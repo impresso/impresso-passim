@@ -13,7 +13,7 @@ Post-processing of the impresso historical newspaper corpus after text-reuse det
   - `postprocess_textreuse_clusters.py` — cluster records, `lexicaloverlap` (mean pairwise Jaccard, deterministic sampling).
   - `postprocess_textreuse_passages.py` — passage records, uses medoid alignment refinement.
   - `passages_by_title_year.py` — regroup passages by title/year.
-  - `post_hoc_clustering.py` — temporal-gap bisection + Louvain communities on shingle-Jaccard graph.
+  - `post_hoc_clustering.py` — temporal-gap bisection + Louvain communities on a shared-word-run (longest contiguous match) graph.
   - `alignment_refinement.py` — two-phase alignment: collinear exact anchors, then OCR-tolerant gap matching.
   - `dask_orchestration_refinement.py` — streaming S3 → refined `.jsonl.bz2` pipeline.
 - `tests/` — pytest suite; `conftest.py` mocks `dask`, `impresso_commons`, `impresso_essentials`, `docopt`, so unit tests run without them.
