@@ -133,7 +133,8 @@ def align_two_phase_with_ocr(
 
     Phase 1: Identifies all solid multi-word anchor runs (>= min_anchor_tokens)
              using exact token matching.
-    Phase 2: In the small gaps between consecutive anchors (<= max_gap_tokens),
+    Phase 2: In the small gaps between consecutive anchors, and in the leading/trailing
+             gaps at the passage edges (<= max_gap_tokens),
              aligns corrupted words that have character similarity >= ocr_sim_threshold
              (e.g., 'vandolse' <=> 'vaudolse', 'Bestlères' <=> 'Bessiéres').
 
@@ -141,7 +142,7 @@ def align_two_phase_with_ocr(
         text_a: First passage text.
         text_b: Second passage text.
         min_anchor_tokens: Minimum words for an anchor run (default: 3).
-        max_gap_tokens: Maximum tokens in a gap to evaluate for OCR recovery (default: 8).
+        max_gap_tokens: Maximum tokens in a gap to evaluate for OCR recovery (default: 15).
         ocr_sim_threshold: Minimum character similarity ratio for OCR match (default: 0.65).
 
     Returns:
@@ -165,6 +166,41 @@ def align_two_phase_with_ocr(
     ocr_matches = []
     matched_tokens_count = 0
 
+    def resolve_gap(gap_a_start, gap_a_end, gap_b_start, gap_b_end):
+        """Phase 2: bipartite fuzzy matching of words within one bounded gap."""
+        nonlocal matched_tokens_count
+        len_gap_a = gap_a_end - gap_a_start
+        len_gap_b = gap_b_end - gap_b_start
+        if not (0 < len_gap_a <= max_gap_tokens and 0 < len_gap_b <= max_gap_tokens):
+            return
+        sub_a = words_a[gap_a_start:gap_a_end]
+        sub_b = words_b[gap_b_start:gap_b_end]
+
+        # Robust bipartite matching within the local gap
+        # Allows matching even when an OCR error is accompanied by a stray character or inserted word
+        used_b = set()
+        for i1, w_a in enumerate(sub_a):
+            best_sim = 0.0
+            best_j1 = -1
+            for j1, w_b in enumerate(sub_b):
+                if j1 in used_b:
+                    continue
+                sim = difflib.SequenceMatcher(None, w_a, w_b).ratio()
+                if sim > best_sim:
+                    best_sim = sim
+                    best_j1 = j1
+
+            if best_sim >= ocr_sim_threshold and best_j1 != -1:
+                used_b.add(best_j1)
+                pos_a = gap_a_start + i1
+                pos_b = gap_b_start + best_j1
+                match_type = "exact" if best_sim == 1.0 else "ocr"
+                spans_a.append((toks_a[pos_a][1], toks_a[pos_a][2], match_type))
+                spans_b.append((toks_b[pos_b][1], toks_b[pos_b][2], match_type))
+                if match_type == "ocr":
+                    ocr_matches.append((w_a, sub_b[best_j1], round(best_sim, 2)))
+                matched_tokens_count += 1
+
     for idx, anc in enumerate(anchors):
         # Phase 1: Exact anchor span
         spans_a.append((toks_a[anc["start_a"]][1], toks_a[anc["end_a"] - 1][2], "exact"))
@@ -174,40 +210,21 @@ def align_two_phase_with_ocr(
         # Phase 2: Gap resolution between this anchor and the next
         if idx < len(anchors) - 1:
             next_anc = anchors[idx + 1]
-            gap_a_start, gap_a_end = anc["end_a"], next_anc["start_a"]
-            gap_b_start, gap_b_end = anc["end_b"], next_anc["start_b"]
+            resolve_gap(anc["end_a"], next_anc["start_a"], anc["end_b"], next_anc["start_b"])
 
-            len_gap_a = gap_a_end - gap_a_start
-            len_gap_b = gap_b_end - gap_b_start
-
-            if 0 < len_gap_a <= max_gap_tokens and 0 < len_gap_b <= max_gap_tokens:
-                sub_a = words_a[gap_a_start:gap_a_end]
-                sub_b = words_b[gap_b_start:gap_b_end]
-
-                # Robust bipartite matching within the local gap
-                # Allows matching even when an OCR error is accompanied by a stray character or inserted word
-                used_b = set()
-                for i1, w_a in enumerate(sub_a):
-                    best_sim = 0.0
-                    best_j1 = -1
-                    for j1, w_b in enumerate(sub_b):
-                        if j1 in used_b:
-                            continue
-                        sim = difflib.SequenceMatcher(None, w_a, w_b).ratio()
-                        if sim > best_sim:
-                            best_sim = sim
-                            best_j1 = j1
-
-                    if best_sim >= ocr_sim_threshold and best_j1 != -1:
-                        used_b.add(best_j1)
-                        pos_a = gap_a_start + i1
-                        pos_b = gap_b_start + best_j1
-                        match_type = "exact" if best_sim == 1.0 else "ocr"
-                        spans_a.append((toks_a[pos_a][1], toks_a[pos_a][2], match_type))
-                        spans_b.append((toks_b[pos_b][1], toks_b[pos_b][2], match_type))
-                        if match_type == "ocr":
-                            ocr_matches.append((w_a, sub_b[best_j1], round(best_sim, 2)))
-                        matched_tokens_count += 1
+    # Phase 2 at the edges: the leading gap before the first anchor and the trailing
+    # gap after the last anchor (bounded to the max_gap_tokens tokens adjacent to the
+    # anchor), so OCR typos near passage boundaries are not silently dropped.
+    if anchors:
+        first, last = anchors[0], anchors[-1]
+        resolve_gap(
+            max(0, first["start_a"] - max_gap_tokens), first["start_a"],
+            max(0, first["start_b"] - max_gap_tokens), first["start_b"],
+        )
+        resolve_gap(
+            last["end_a"], min(len(words_a), last["end_a"] + max_gap_tokens),
+            last["end_b"], min(len(words_b), last["end_b"] + max_gap_tokens),
+        )
 
     # Sort spans by starting character offset
     spans_a.sort(key=lambda s: s[0])

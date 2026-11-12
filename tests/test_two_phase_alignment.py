@@ -49,3 +49,25 @@ def test_align_two_phase_disjoint_gaps_not_matched():
     res = align_two_phase_with_ocr(text_a, text_b, min_anchor_tokens=2)
     # "pour les communes" vs "avec plusieurs filiales" are real text differences, not OCR typos
     assert len(res["ocr_matches"]) == 0
+
+
+def test_align_two_phase_recovers_ocr_in_trailing_gap():
+    # 'Monireux' and 'toajours' follow the last anchor ("vevey et"), so they
+    # can only be recovered if the trailing edge gap is resolved too.
+    text_a = "La souscription est ouverte à Lansanne s, Vevey et Monireux dès toajours."
+    text_b = "La souscription est ouverte à Lausanne, Vevey et Montreux dès toujours."
+
+    res = align_two_phase_with_ocr(text_a, text_b, min_anchor_tokens=2, ocr_sim_threshold=0.65)
+    pairs = {(a, b) for a, b, _ in res["ocr_matches"]}
+    assert ("lansanne", "lausanne") in pairs
+    assert ("monireux", "montreux") in pairs
+    assert ("toajours", "toujours") in pairs
+
+
+def test_align_two_phase_recovers_ocr_in_leading_gap():
+    text_a = "Monireux dès toajours la souscription est ouverte."
+    text_b = "Montreux dès toujours la souscription est ouverte."
+
+    res = align_two_phase_with_ocr(text_a, text_b, min_anchor_tokens=3)
+    pairs = {(a, b) for a, b, _ in res["ocr_matches"]}
+    assert ("monireux", "montreux") in pairs
