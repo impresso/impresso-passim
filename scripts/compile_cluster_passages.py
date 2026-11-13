@@ -19,13 +19,14 @@ No join with `tr_clusters` is needed: passage records already carry
 text-reuse importer for the record schema).
 
 Usage:
-    compile_cluster_passages.py --log-file=<lf> [--s3-bucket=<sb>] [--passage-input=<pi>] [--output-dir=<od>] [--n-buckets=<nb>] [--min-cluster-size=<mcs>] [--min-time-delta=<mtd>] [--titles=<t>] [--max-files=<mf>] [--local-output=<lo>] [--n-workers=<nw>] [--verbose]
+    compile_cluster_passages.py --log-file=<lf> [--s3-bucket=<sb>] [--passage-input=<pi>] [--output-bucket=<ob>] [--output-dir=<od>] [--n-buckets=<nb>] [--min-cluster-size=<mcs>] [--min-time-delta=<mtd>] [--titles=<t>] [--max-files=<mf>] [--local-output=<lo>] [--n-workers=<nw>] [--verbose]
 
 Options:
     --log-file=<lf>             Path to log file.
     --s3-bucket=<sb>            S3 bucket [default: 41-processed-data-staging].
     --passage-input=<pi>        Prefix of the per-title-year passages [default: textreuse/textreuse_passim_v1-0-0/results/tr_passages].
-    --output-dir=<od>           Output prefix in the bucket [default: textreuse/textreuse_passim_v1-0-0/results/tr_clusters_with_passages].
+    --output-bucket=<ob>        S3 bucket to write to (default: same as --s3-bucket).
+    --output-dir=<od>           Output prefix in the output bucket [default: textreuse/textreuse_passim_v1-0-0/results/tr_clusters_with_passages].
     --n-buckets=<nb>            Number of cluster hash buckets [default: 256].
     --min-cluster-size=<mcs>    Keep clusters with at least this many passages (OR-combined with --min-time-delta) [default: 0].
     --min-time-delta=<mtd>      Keep clusters spanning at least this many days (OR-combined with --min-cluster-size) [default: 0].
@@ -38,7 +39,14 @@ Options:
 
 import json
 import logging
+import os
 import zlib
+
+# botocore >= 1.36 sends CRC checksums on uploads by default, which the Switch
+# object store rejects (MissingContentLength on UploadPart). Only send them when
+# the operation requires it. Must be set before boto clients are created.
+os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
 from typing import Any, Dict, List, Optional
 
 from docopt import docopt
@@ -135,6 +143,7 @@ def run(
     max_files: int,
     n_workers: int,
     local_output: Optional[str] = None,
+    output_bucket: Optional[str] = None,
     titles: Optional[List[str]] = None,
 ) -> None:
     import pandas as pd
@@ -147,7 +156,7 @@ def run(
     if local_output:
         output_root, out_opts = local_output.rstrip("/"), None
     else:
-        output_root, out_opts = f"s3://{s3_bucket}/{output_dir.strip('/')}", IMPRESSO_STORAGEOPT
+        output_root, out_opts = f"s3://{output_bucket or s3_bucket}/{output_dir.strip('/')}", IMPRESSO_STORAGEOPT
 
     # s3fs glob (impresso_essentials.fixed_s3fs_glob supports a single '*' only)
     files = sorted(s3fs.S3FileSystem(**IMPRESSO_STORAGEOPT).glob(input_glob))
@@ -236,6 +245,7 @@ def main() -> None:
         max_files=int(args["--max-files"]),
         n_workers=int(args["--n-workers"]),
         local_output=args["--local-output"],
+        output_bucket=args["--output-bucket"],
         titles=[t.strip() for t in args["--titles"].split(",") if t.strip()] if args["--titles"] else None,
     )
 
