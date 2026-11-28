@@ -98,17 +98,17 @@ def find_chained_contiguous_spans(
         return []
 
     # Enforce collinearity (monotonic progression in both texts)
-    # This prevents inverted / transposed cross-over anchors (e.g. an agency block moved
-    # from the bottom to the top) from creating contradictory negative gaps.
+    # Weight anchors by their token length so longer exact matches are strongly prioritized
+    # over scattered short coincidences.
     filtered_anchors.sort(key=lambda x: x["start_a"])
-    dp_chain = [1] * len(filtered_anchors)
+    dp_chain = [a["length"] for a in filtered_anchors]
     parent = [-1] * len(filtered_anchors)
 
     for i in range(len(filtered_anchors)):
         for j in range(i):
             if filtered_anchors[j]["end_b"] <= filtered_anchors[i]["start_b"]:
-                if dp_chain[j] + 1 > dp_chain[i]:
-                    dp_chain[i] = dp_chain[j] + 1
+                if dp_chain[j] + filtered_anchors[i]["length"] > dp_chain[i]:
+                    dp_chain[i] = dp_chain[j] + filtered_anchors[i]["length"]
                     parent[i] = j
 
     best_idx = dp_chain.index(max(dp_chain))
@@ -410,34 +410,86 @@ def refine_cluster_passages_with_medoid(
         for r in sample_pool
     ]
 
+    # Score candidate medoids by coverage / containment: how much of all other
+    # passages' tokens are contained within this passage?
+    # This selects the most complete witness (e.g. ranks 1-20 rather than a shorter edit of ranks 1-15),
+    # preventing valid reuse in longer passages from being truncated as false "tail noise".
     scores = []
     for i, ts_i in enumerate(token_sets):
         sims = [
-            (len(ts_i & ts_j) / len(ts_i | ts_j))
+            (len(ts_i & ts_j) / len(ts_j))
             for j, ts_j in enumerate(token_sets)
-            if i != j and (ts_i | ts_j)
+            if i != j and len(ts_j) > 0
         ]
         scores.append(sum(sims) / len(sims) if sims else 0.0)
 
-    medoid_idx = scores.index(max(scores))
-    medoid_text = sample_pool[medoid_idx].get("text", "")
+    medoid_idx = scores.index(max(scores)) if scores else 0
+    medoid_record = sample_pool[medoid_idx]
+    medoid_text = medoid_record.get("text", "")
+
+    # Collect medoid boundary evidence across pairwise alignments against cluster members
+    medoid_start_candidates = []
+    medoid_end_candidates = []
 
     for r in records:
         text = r.get("text", "")
-        match = longest_contiguous_matching_span(
-            text, medoid_text, min_tokens=min_tokens
+        if r is medoid_record:
+            continue
+        # Use two-phase alignment (exact chained anchors + OCR gap bridging)
+        alignment = align_two_phase_with_ocr(
+            text, medoid_text, min_anchor_tokens=min(min_tokens, 3)
         )
-        r["lcs_token_count"] = match["token_count"]
-        span = match["char_span_a"]
-        if span is not None:
-            rel_start, rel_end = span
+        spans_a = alignment.get("spans_a", [])
+        spans_b = alignment.get("spans_b", [])
+        total_tokens = alignment.get("total_matched_tokens", 0)
+        r["lcs_token_count"] = total_tokens
+
+        if spans_a and total_tokens >= min_tokens:
+            rel_start = spans_a[0][0]
+            rel_end = spans_a[-1][1]
             base_begin = r.get("begin", 0)
             r["lcs_begin"] = base_begin + rel_start
             r["lcs_end"] = base_begin + rel_end
-            r["lcs_text"] = match["matched_text_a"]
+            r["lcs_text"] = text[rel_start:rel_end]
+
+            if spans_b:
+                medoid_start_candidates.append(spans_b[0][0])
+                medoid_end_candidates.append(spans_b[-1][1])
         else:
-            r["lcs_begin"] = None
-            r["lcs_end"] = None
-            r["lcs_text"] = None
+            # Fall back to strict contiguous span if two-phase found no multi-token anchor
+            match = longest_contiguous_matching_span(
+                text, medoid_text, min_tokens=min_tokens
+            )
+            r["lcs_token_count"] = match["token_count"]
+            span_a = match["char_span_a"]
+            span_b = match.get("char_span_b")
+            if span_a is not None:
+                rel_start, rel_end = span_a
+                base_begin = r.get("begin", 0)
+                r["lcs_begin"] = base_begin + rel_start
+                r["lcs_end"] = base_begin + rel_end
+                r["lcs_text"] = match["matched_text_a"]
+                if span_b is not None:
+                    medoid_start_candidates.append(span_b[0])
+                    medoid_end_candidates.append(span_b[1])
+            else:
+                r["lcs_begin"] = None
+                r["lcs_end"] = None
+                r["lcs_text"] = None
+
+    # Refine the medoid record's own span to encompass the matched region across peers
+    base_begin = medoid_record.get("begin", 0)
+    if medoid_start_candidates and medoid_end_candidates:
+        m_start = min(medoid_start_candidates)
+        m_end = max(medoid_end_candidates)
+        medoid_record["lcs_begin"] = base_begin + m_start
+        medoid_record["lcs_end"] = base_begin + m_end
+        medoid_record["lcs_text"] = medoid_text[m_start:m_end]
+        medoid_record["lcs_token_count"] = len(tokenize_with_offsets(medoid_record["lcs_text"]))
+    else:
+        medoid_record["lcs_begin"] = base_begin
+        medoid_record["lcs_end"] = medoid_record.get("end")
+        medoid_record["lcs_text"] = medoid_text
+        medoid_record["lcs_token_count"] = len(tokenize_with_offsets(medoid_text))
 
     return records

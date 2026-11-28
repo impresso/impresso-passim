@@ -64,26 +64,53 @@ def split_by_temporal_episodes(
     return episodes
 
 
+def _candidate_pairs_by_kmer(passages: List[Dict], k: int) -> set:
+    """Return unique (i, j) index pairs (i < j) sharing at least one word k-gram."""
+    from collections import defaultdict
+    index = defaultdict(list)
+    for idx, p in enumerate(passages):
+        words = (p.get("text") or "").lower().split()
+        if len(words) < k:
+            continue
+        seen_kgrams = set()
+        for pos in range(len(words) - k + 1):
+            kg = tuple(words[pos:pos + k])
+            if kg not in seen_kgrams:
+                seen_kgrams.add(kg)
+                index[kg].append(idx)
+
+    pairs = set()
+    for idxs in index.values():
+        if len(idxs) < 2:
+            continue
+        for a in range(len(idxs)):
+            ia = idxs[a]
+            for b in range(a + 1, len(idxs)):
+                ib = idxs[b]
+                pairs.add((ia, ib) if ia < ib else (ib, ia))
+    return pairs
+
+
 def partition_by_lcs_communities(
     passages: List[Dict],
     min_tokens: int = 6,
     resolution: float = 1.0,
     seed: int = 42,
+    max_episode_size: int = 500,
 ) -> List[List[Dict]]:
     """Build a contiguous LCS matching graph and partition into Louvain communities.
 
-    Constructs a graph where nodes are passages, and an edge is placed between two
-    passages if and only if they share a contiguous run of at least `min_tokens` words.
-    The edge weight is the length of the longest contiguous match.
-
-    Then applies Louvain community detection to separate transitively chained components
-    into internally cohesive sub-clusters.
+    Uses a k-mer (k=min_tokens) inverted index to avoid O(N^2) all-pairs
+    comparisons. For episodes larger than `max_episode_size`, clusters a
+    deterministic sample first and assigns remaining passages to the best
+    matching community medoid.
 
     Args:
         passages: List of passage dicts with 'id' and 'text'.
         min_tokens: Minimum contiguous tokens required to establish a valid graph edge.
         resolution: Louvain resolution parameter (>1.0 produces smaller, tighter clusters).
         seed: Random seed for deterministic Louvain partitioning.
+        max_episode_size: Maximum passages to cluster directly before sampling + medoid assignment.
 
     Returns:
         List of passage sub-lists, each corresponding to a detected community.
@@ -92,6 +119,34 @@ def partition_by_lcs_communities(
     if n <= 1:
         return [passages] if passages else []
 
+    if n > max_episode_size:
+        ordered = sorted(passages, key=lambda p: p.get("id", ""))
+        step = n / max_episode_size
+        sample_indices = {int(i * step) for i in range(max_episode_size)}
+        sample = [ordered[i] for i in sorted(sample_indices)]
+        rest = [ordered[i] for i in range(n) if i not in sample_indices]
+
+        communities = partition_by_lcs_communities(
+            sample, min_tokens=min_tokens, resolution=resolution, seed=seed, max_episode_size=max_episode_size
+        )
+        medoids = [max(comm, key=lambda p: len(p.get("text") or "")) for comm in communities]
+        unmatched: List[Dict] = []
+        for p in rest:
+            p_text = p.get("text") or ""
+            best_idx, best_cnt = -1, min_tokens - 1
+            for c_idx, med in enumerate(medoids):
+                cnt = longest_contiguous_matching_span(p_text, med.get("text") or "", min_tokens=min_tokens)["token_count"]
+                if cnt > best_cnt:
+                    best_cnt = cnt
+                    best_idx = c_idx
+            if best_idx >= 0:
+                communities[best_idx].append(p)
+            else:
+                unmatched.append(p)
+        if unmatched:
+            communities.append(unmatched)
+        return communities
+
     G = nx.Graph()
     passage_by_id = {}
     for p in passages:
@@ -99,19 +154,17 @@ def partition_by_lcs_communities(
         passage_by_id[pid] = p
         G.add_node(pid)
 
-    # Add edges where contiguous match >= min_tokens
-    for i in range(n):
-        p_i = passages[i]
-        for j in range(i + 1, n):
-            p_j = passages[j]
-            match = longest_contiguous_matching_span(
-                p_i.get("text", ""),
-                p_j.get("text", ""),
-                min_tokens=min_tokens,
-            )
-            count = match["token_count"]
-            if count >= min_tokens:
-                G.add_edge(p_i["id"], p_j["id"], weight=count)
+    # Add edges only for candidate pairs sharing at least one min_tokens-gram
+    for i, j in sorted(_candidate_pairs_by_kmer(passages, k=min_tokens)):
+        p_i, p_j = passages[i], passages[j]
+        match = longest_contiguous_matching_span(
+            p_i.get("text", ""),
+            p_j.get("text", ""),
+            min_tokens=min_tokens,
+        )
+        count = match["token_count"]
+        if count >= min_tokens:
+            G.add_edge(p_i["id"], p_j["id"], weight=count)
 
     result_clusters: List[List[Dict]] = []
 

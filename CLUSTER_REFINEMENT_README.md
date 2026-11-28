@@ -59,7 +59,84 @@ For any cluster of size $N > 3$, this intersection almost always drops to $0.0\%
 
 ---
 
-## 2. Architecture Overview
+## 2. Existing Data: Structure and Storage Layout
+
+All refinement inputs are the published outputs of the passim run `textreuse_passim_v1-0-0`, stored in the Switch Cloud S3 bucket `41-processed-data-staging` (endpoint `https://os.zhdk.cloud.switch.ch/`). They are also the inputs of the Solr indexer (`impresso-pyindexing`, `impresso_solr/solr_importers/textreuse.py`), so any refined output must stay compatible with them.
+
+```
+s3://41-processed-data-staging/textreuse/textreuse_passim_v1-0-0/
+├── components/                  intermediate passim components
+└── results/
+    ├── tr_clusters/             87 files  tr_clusters-NNNN.jsonl.bz2            (0.41 GB)
+    ├── tr_passages/             4,297 files  <NP>/tr_passages-<NP>-<YYYY>.jsonl.bz2  (9.31 GB)
+    └── tr_doc_cluster_index/    content item -> cluster ids
+```
+
+### 2.1 Identifiers
+
+| Identifier | Format | Example |
+| :--- | :--- | :--- |
+| Content item (`ci_id`) | `<NP>-<YYYY>-<MM>-<DD>-<edition>-i<NNNN>` | `IMP-2008-01-12-a-i0056` |
+| Cluster (`cluster_id`) | `tr-all-v1-24-c<n>` | `tr-all-v1-24-c467076` |
+| Passage reference (in cluster records) | `<ci_id>@<begin>:<end>` | `IMP-2008-01-12-a-i0056@744:1245` |
+| Passage id (in passage records) | `c<n>-<ci_id>@<begin>:<end>` | `c467076-IMP-2008-01-12-a-i0056@744:1245` |
+
+Newspaper codes (`<NP>`) contain no hyphen, so `ci_id.split("-")` yields exactly six parts (the indexer relies on this).
+
+### 2.2 Cluster records (`tr_clusters`)
+
+One JSON line per cluster. **Passages are referenced by id only — no dates or texts.**
+
+```json
+{"id": "tr-all-v1-24-c467076", "min_date": "2001-10-05", "max_date": "2013-02-02",
+ "cluster_size": 33, "time_delta": 4138, "newspapers": ["EXP", "IMP"],
+ "passages": ["IMP-2008-01-12-a-i0056@744:1245", "..."],
+ "doc_ids": ["EXP-2003-09-27-a-i0132", "..."], "lexical_overlap": 23.86}
+```
+
+The cluster files are not ordered or indexed by cluster id: finding one cluster means scanning the files.
+
+### 2.3 Passage records (`tr_passages`)
+
+One JSON line per passage, grouped per newspaper and year (written by `passages_by_title_year.py`). Each record already carries its cluster's id and statistics:
+
+```json
+{"id": "c120259196311-actionfem-1927-11-15-a-i0002@2636:3068",
+ "ci_id": "actionfem-1927-11-15-a-i0002", "cluster_id": "tr-all-v1-24-c120259196311",
+ "date": "1927-11-15", "begin": 2636, "end": 3068,
+ "pages": [{"id": "actionfem-1927-11-15-a-p0008", "seq": 8, "regions": [{"start": 2636, "length": 432, "coords": {"x": 1009, "y": 2169, "w": 850, "h": 480}}]}],
+ "text": "Française qui\népouse un étranger reste Française ...", "title": "La nouvelle loi de la nationalité française.",
+ "cluster_size": 2, "cluster_time_delta": 97, "cluster_lexial_overlap": 51.92,
+ "connected_clusters": ["tr-all-v1-24-c8590382170", "..."], "n_connected_clusters": 3}
+```
+
+Note the upstream misspelling `cluster_lexial_overlap`. A content item can contain passages of several clusters (`connected_clusters`).
+
+### 2.4 Document–cluster index (`tr_doc_cluster_index`)
+
+One line per content item, used to add `cluster_id_ss` to the main Solr index:
+`{"docid": "actionfem-1927-12-15-a-i0014", "clusters": "['tr-all-v1-24-c487298']", "title_year": "actionfem-1927"}` (note: `clusters` is a stringified Python list).
+
+### 2.5 Consequence for refinement: the cluster-passage view
+
+Refinement works per cluster and needs every passage with its date and text, but the data is split the other way round: cluster records hold only ids, and texts are filed by newspaper-year. Joining them on the fly per cluster is impractical (a cluster's passages can be spread over hundreds of files). Therefore `scripts/compile_cluster_passages.py` regroups `tr_passages` **once** into a cluster-centric view (no join with `tr_clusters` is needed, since passage records already carry `cluster_id`, `cluster_size` and `cluster_time_delta`):
+
+```
+<output>/passages/bucket=<k>/part.*.parquet   one row per passage, k = crc32(cluster_id) % n_buckets,
+                                              sorted by (cluster_id, date, id); page coordinates dropped
+<output>/clusters/part.*.parquet              one row per cluster: cluster_size, n_passages_found,
+                                              cluster_time_delta, min/max_date, n_newspapers, bucket
+```
+
+- One cluster is read with `read_cluster_passages(root, cluster_id, n_buckets)`; the bucket is computed from the id, so no lookup index is needed.
+- `n_passages_found != cluster_size` flags incomplete clusters (expected only for partial runs).
+- `cluster_lexial_overlap` is renamed `cluster_lexical_overlap`.
+
+Validation (Nov 2026): a run restricted to the newspapers `EXP,IMP` (338 input files, 16 buckets) took ~5 min with 4 local workers and produced 3.84M clusters / 3.83 GB, written to `s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/tr_clusters_with_passages/`. Cluster `tr-all-v1-24-c467076` reads back complete (33/33 passages). The full corpus run (4,297 files, recommended 256 buckets) has not been done yet. Operational details: [`HOWTO.md`](HOWTO.md).
+
+---
+
+## 3. Architecture Overview
 
 The refinement system consists of two synergistic layers:
 
@@ -72,14 +149,14 @@ flowchart TD
         L --> S[Coherent Synchronic Episodes]
         S --> P[Multi-Prototype Signature Selection]
         P -->|Length-Stratified Prototypes| X[Cross-Episode Candidate Filter]
-        X -->|Verified 2-Phase Alignment| G[Cross-Episode Evidence Graph]
+        X -->|Verified contiguous alignment| G[Cross-Episode Evidence Graph]
     end
 
     subgraph Layer2 [2. Two-Phase Passage Alignment]
         Pair[Pair of Passages] --> Ph1[Phase 1: Collinear Exact Anchors]
         Ph1 -->|k-mer >= 3 tokens with Monotonic DP| Gap[Unaligned Token Gaps]
         Gap --> Ph2[Phase 2: Local Bipartite OCR Recovery]
-        Ph2 -->|Bounded Levenshtein / Jaro-Winkler >= 65%| A[Refined High-Fidelity Alignment]
+        Ph2 -->|difflib ratio >= 0.65, incl. leading/trailing gaps| A[Refined High-Fidelity Alignment]
     end
 
     Layer1 --> Layer2
@@ -98,11 +175,11 @@ flowchart TD
 
 ---
 
-## 3. Temporal Episode Decomposition & Cross-Episode Linkage (`scripts/post_hoc_clustering.py`)
+## 4. Temporal Episode Decomposition & Cross-Episode Linkage (`scripts/post_hoc_clustering.py`)
 
 To break giant transitive drift components into tight, historically meaningful units without severing genuine diachronic connections (such as 50- or 100-year commemorative reprints), the refinement pipeline implements a two-stage procedure: **Temporal Episode Decomposition** followed by **Cross-Episode Textual Linkage**.
 
-### 3.1 Methodological Distinctions: Episodes, Relations, and Transmission
+### 4.1 Methodological Distinctions: Episodes, Relations, and Transmission
 
 When clustering text reuse across centuries, the system explicitly separates clustering mechanics from historical interpretation:
 
@@ -134,12 +211,12 @@ When clustering text reuse across centuries, the system explicitly separates clu
 
 ---
 
-### 3.2 Step 1: Temporal Gap Bisection
+### 4.2 Step 1: Temporal Gap Bisection
 News events and text reuse stories are naturally bursty. When a cluster spans decades, any time gap exceeding a threshold (default: `max_gap_days = 60`) represents an insurmountable temporal boundary for contemporary circulation:
 
 1. Passages within a monster component are sorted chronologically by publication date.
 2. If `delta_t = t_{i+1} - t_i > max_gap_days`, the cluster is sliced into independent temporal episodes.
-3. **Result**: In cluster `c307`, temporal bisection immediately splits 42k passages spanning 141 years into **29 distinct historical episodes**, completely isolating an 1873 financial loan subscription from a 1914 war mobilization notice.
+3. **Result**: In the curated 18-passage excerpt of cluster `c307` (`sample_data/`), bisection yields 5 episodes: four short bursts in 1873–1874 and an isolated 1973 centenary reprint. (A figure of 29 episodes for the full 42k-passage cluster was reported earlier; it has not been re-verified on the current data.)
 
 > [!NOTE]
 > **In plain language — Separating different moments of circulation**
@@ -154,13 +231,16 @@ News events and text reuse stories are naturally bursty. When a cluster spans de
 
 ---
 
-### 3.3 Step 2: Louvain Community Detection (Within-Episode)
-Within any single temporal episode containing multiple events, a token-Jaccard similarity graph is constructed:
-- Nodes: Passages in the episode.
-- Edges: Weighted by pairwise token Jaccard similarity:
-  $$J(A, B) = \frac{|V_A \cap V_B|}{|V_A \cup V_B|}$$
-- Edges with $J(A, B) < 0.15$ (default `similarity_threshold`) are pruned.
-- The Louvain modularity optimization algorithm partitions the graph into dense community subgraphs, separating coincidental administrative formulas from core narrative stories.
+### 4.3 Step 2: Louvain Community Detection (Within-Episode)
+Within each temporal episode, `partition_by_lcs_communities` builds a **shared-word-run graph**:
+- Nodes: passages in the episode.
+- Edges: two passages are linked if they share a contiguous run of at least `min_tokens` words (default 6); the edge weight is the length of the longest such run (`longest_contiguous_matching_span`).
+- Disconnected passages become singletons; each connected component is then partitioned with **Louvain** modularity optimization (`networkx.algorithms.community.louvain_communities`, `resolution=1.0`, `seed=42`).
+
+`recluster_monster_component` applies this only to episodes with more than 2 passages.
+
+> [!WARNING]
+> Earlier versions of this document described a token-Jaccard graph pruned at `similarity_threshold = 0.15`. That is not what the code does: the `--similarity-threshold` option of the Dask script is only used as `min_tokens` when it is `>= 1`; otherwise `min_tokens = 6` applies.
 
 > [!NOTE]
 > **In plain language — Distinguishing different stories published at the same time**
@@ -169,15 +249,18 @@ Within any single temporal episode containing multiple events, a token-Jaccard s
 >
 > For example, newspapers might publish reports about a railway accident, parliamentary proceedings, and financial announcements during the same week.
 >
-> The system compares the vocabulary of these texts and identifies groups whose members share relatively similar wording. This helps distinguish separate stories even when they circulated during the same period. However, shared vocabulary alone does not guarantee that the articles concern the same historical event.
+> The system checks which texts share longer word-for-word passages and identifies groups whose members are tightly connected in this way. This helps distinguish separate stories even when they circulated during the same period. However, shared vocabulary alone does not guarantee that the articles concern the same historical event.
 
 ---
 
-### 3.4 Step 3: Cross-Episode Textual Linkage
+### 4.4 Step 3: Cross-Episode Textual Linkage
 
 While temporal bisection successfully halts transitive drift across decades, a pure chronological cut would permanently sever long-range historical reprinting (e.g. an 1820 proclamation reprinted verbatim in 1920). 
 
 To restore these connections without re-creating monster drift, cross-episode linkage runs across the decomposed episodes:
+
+> [!IMPORTANT]
+> **Implementation status:** the design below is not yet implemented in `scripts/`. The notebook `notebooks/explore_cluster_refinement.ipynb` contains a minimal version (`link_episodes`): the longest passage of the first and last episode are compared with `longest_contiguous_matching_span` (`min_tokens = 5`). Multi-prototype signatures, candidate filtering and the episode relation graph are planned.
 
 #### 1. Multi-Prototype Episode Signatures (Avoiding Single-Medoid Blind Spots)
 A single episode medoid can miss genuine historical relationships when an episode contains multiple textual variants (e.g. an 1820 episode containing 10 short telegram summaries and 1 complete declaration; a simple medoid would select the short summary, missing a 1920 reprint of the full declaration).
@@ -197,7 +280,7 @@ The system selects a prototype budget $K \in [2, 4]$ per episode:
 
 #### 2. Two-Stage Candidate Filtering and Alignment Verification
 - **Candidate Generation**: Lightweight token-vocabulary overlap (MinHash / token Jaccard $\ge 0.20$) evaluates prototype pairs across episodes.
-- **Link Verification**: Candidates are validated using strict contiguous token alignment (`longest_contiguous_matching_span` with $\ge 25$ words) or Phase 2 bounded Levenshtein alignment. Bag-of-words formula false-positives are discarded.
+- **Link Verification**: Candidates are validated using strict contiguous token alignment (`longest_contiguous_matching_span` with $\ge 25$ words) or Phase 2 OCR-tolerant alignment. Bag-of-words formula false-positives are discarded.
 
 > [!NOTE]
 > **In plain language — Checking whether two episodes really share text**
@@ -222,7 +305,7 @@ Cross-episode relations are stored as an **attributed adjacency graph** ($G = (V
 
 ---
 
-### 3.5 Computational Complexity Profile
+### 4.5 Computational Complexity Profile
 
 The computational cost of post-hoc refinement is decomposed as follows:
 
@@ -237,7 +320,7 @@ Splitting $N = 40,000$ into $M = 29$ episodes of $n_k \approx 500$ reduces the p
 
 ---
 
-### 3.6 Sample Pairwise Jaccard Cohesion (`lexicaloverlap`)
+### 4.6 Sample Pairwise Jaccard Cohesion (`lexicaloverlap`)
 The upstream metric in `scripts/postprocess_textreuse_clusters.py` was replaced with deterministic pairwise Jaccard sampling:
 $$\text{Cohesion}(C) = \frac{1}{|S|} \sum_{(i, j) \in S} \frac{|V_i \cap V_j|}{|V_i \cup V_j|} \times 100\%$$
 where $S$ is sampled up to $M = 50$ pairs deterministically using `random.Random(42)`. This provides a stable $[0\%, 100\%]$ measure of internal lexical cohesion that scales efficiently to clusters of any size.
@@ -255,7 +338,7 @@ where $S$ is sampled up to $M = 50$ pairs deterministically using `random.Random
 
 ---
 
-## 4. Two-Phase Passage Alignment (`scripts/alignment_refinement.py`)
+## 5. Two-Phase Passage Alignment (`scripts/alignment_refinement.py`)
 
 Once passages are grouped into coherent clusters, their boundaries and shared textual spans are aligned down to the character level using a two-phase anchor-and-fill algorithm.
 
@@ -268,7 +351,7 @@ Once passages are grouped into coherent clusters, their boundaries and shared te
 >
 > This produces a more precise identification of the reused text and makes it possible to highlight corresponding passages in different newspaper articles.
 
-### 4.1 Phase 1: Collinear Exact Anchors
+### 5.1 Phase 1: Collinear Exact Anchors
 Exact word matching is fast and unambiguous, but text reuses often contain insertions, omissions, or transposed blocks (e.g., an agency list moved from bottom to top).
 
 1. **Tokenization with Character Offsets**: Tokens are extracted preserving their exact character start/end coordinates in the raw text:
@@ -278,20 +361,29 @@ Exact word matching is fast and unambiguous, but text reuses often contain inser
    $$\text{Anchor}_1(i_1, j_1) \prec \text{Anchor}_2(i_2, j_2) \iff i_1 + L_1 \le i_2 \text{ and } j_1 + L_1 \le j_2$$
    This guarantees strictly monotonic narrative flow across both documents.
 
-### 4.2 Phase 2: Local Bipartite OCR Gap Resolution
-Between each pair of collinear anchors $(\text{Anchor}_k, \text{Anchor}_{k+1})$, there exists an unaligned gap of tokens:
-- Gap in $A$: Tokens $[i_k + L_k, \dots, i_{k+1} - 1]$
-- Gap in $B$: Tokens $[j_k + L_k, \dots, j_{k+1} - 1]$
+### 5.2 Phase 2: Local Bipartite OCR Gap Resolution
+Phase 2 examines the unaligned token gaps
+- between each pair of consecutive anchors $(\text{Anchor}_k, \text{Anchor}_{k+1})$, and
+- before the first anchor and after the last anchor (the `max_gap_tokens` tokens adjacent to it),
 
-Because the gap is tightly bounded by Phase 1 anchors, fuzzy string matching can be performed safely without risk of global drift:
-1. **Bipartite Similarity Matrix**: For each token $u \in \text{Gap}_A$ and $v \in \text{Gap}_B$, character similarity is computed via SequenceMatcher ratio:
-   $$\text{sim}(u, v) = \frac{2 \cdot M}{|u| + |v|}$$
-2. **Greedy Matching**: Pairs with $\text{sim}(u, v) \ge \text{threshold}$ (default: `0.65`) are matched greedily from highest to lowest similarity.
-3. **Monotonic Span Resolution**: Matched tokens are tagged as Phase 2 spans and integrated with Phase 1 exact spans.
+provided both sides of the gap are non-empty and at most `max_gap_tokens` (default 15) long. Because each gap is bounded by anchors, fuzzy matching is local and cannot drift:
+1. **Similarity**: for tokens $u \in \text{Gap}_A$, $v \in \text{Gap}_B$, `difflib.SequenceMatcher` ratio $\text{sim}(u, v) = \frac{2M}{|u| + |v|}$.
+2. **Greedy assignment**: tokens of $A$ are processed left to right; each takes its most similar unused token of $B$ if $\text{sim} \ge$ `ocr_sim_threshold` (default 0.65). Word order inside a gap is not enforced.
+3. **Spans**: matches are reported as character spans tagged `exact` (sim = 1) or `ocr`.
+
+Edge gaps were added in Nov 2026: before that, typos after the last anchor (e.g. `Monireux` ↔ `Montreux`, `toajours` ↔ `toujours` in a short sentence) were silently missed.
+
+### 5.3 Medoid Selection & Bounding Box Refinement
+When refining passages within a multi-passage cluster against a reference medoid:
+1. **Coverage / Containment Medoid Selection**: Rather than symmetric Jaccard (which unfairly favors shorter, heavily-edited excerpts), candidate medoids are scored by **token containment / coverage**:
+   $$\text{score}(i) = \frac{1}{N-1} \sum_{j \neq i} \frac{|T_i \cap T_j|}{|T_j|}$$
+   This selects the most complete witness of the text (e.g. an article printing ranks 1–20 rather than an excerpt printing only ranks 1–15), preventing valid reuse in longer passages from being truncated as false "tail noise".
+2. **Two-Phase Span Projection**: Passages are aligned to the coverage medoid using `align_two_phase_with_ocr`. The refined span spans from the first aligned token (exact anchor or OCR recovery) to the last.
+3. **Punctuation & Whitespace Absorption**: Trivial boundary margins ($\le 3$ characters with no alphanumeric tokens, e.g. `.` or `.\n`) are absorbed into the passage text rather than struck out as trimmed text. Only substantive extraneous material ($> 3$ chars or containing alphanumeric words) is trimmed.
 
 ---
 
-## 5. Production Benchmark Results
+## 6. Production Benchmark Results
 
 The alignment algorithm was benchmarked on production 19th-century Swiss newspaper text reuse from the Impresso corpus (`JDG`, `GAV`, `NV2`):
 
@@ -306,9 +398,9 @@ Interactive visual comparisons can be viewed by opening [`two_phase_ocr_alignmen
 
 ---
 
-## 6. API Reference & Code Usage
+## 7. API Reference & Code Usage
 
-### 6.1 Distributed Dask Orchestration Pipeline (`scripts/dask_orchestration_refinement.py`)
+### 7.1 Distributed Dask Orchestration Pipeline (`scripts/dask_orchestration_refinement.py`)
 To process the entire corpus stored across S3 bz2 partitions in parallel:
 
 ```bash
@@ -321,14 +413,17 @@ python scripts/dask_orchestration_refinement.py \
     --n-workers=16
 ```
 
-Pipeline flow:
+> [!WARNING]
+> **Not functional on the current data.** The script reads `tr_clusters`, whose `passages` are id strings without dates or texts (section 2.2). Monster clusters therefore fail in the temporal split (`'str' object has no attribute 'get'`, caught and written out with `processing_error`), and all other clusters pass through unrefined. Its unit test uses embedded passage dicts and hides this. It must be switched to the cluster-passage view (section 2.5). Further known issues: sub-clusters inherit the parent's `doc_ids`, `newspapers`, dates, `time_delta` and `lexical_overlap` (only `cluster_size` is recomputed) and embed passage dicts, so they would not match the indexer's cluster schema; `--batch-size` is unused; the `time_delta > 365` rule flags many small clusters as monsters; there is no size cap for very large episodes.
+
+Intended pipeline flow:
 1. Streams bz2 JSON Lines partitions into distributed Dask Bags.
 2. Identifies monster clusters (`size > 100` or `time_delta > 365d`).
 3. Breaks monster drift components into episodic sub-clusters using temporal bisection and Louvain community detection.
 4. Refines passage boundaries via medoid LCS alignment.
 5. Re-partitions and persists refined cluster and passage records back to S3.
 
-### 6.2 Two-Phase Passage Alignment
+### 7.2 Two-Phase Passage Alignment
 ```python
 from scripts.alignment_refinement import align_two_phase_with_ocr
 
@@ -338,8 +433,8 @@ text_b = "A Lausanne: Banque cantonale vaudolse ... A Montreux:"
 result = align_two_phase_with_ocr(
     text_a, 
     text_b, 
-    min_anchor_tokens=3, 
-    ocr_similarity_threshold=0.65
+    min_anchor_tokens=3,
+    ocr_sim_threshold=0.65,
 )
 
 print(f"Anchors found: {result['anchor_count']}")
@@ -351,7 +446,7 @@ for ta, tb, sim in result['ocr_matches']:
 # result['spans_a'] -> list of (start_char, end_char, 'exact' | 'ocr')
 ```
 
-### 6.2 Cluster Medoid Refinement
+### 7.3 Cluster Medoid Refinement
 When refining passages across an entire cluster:
 ```python
 from scripts.alignment_refinement import refine_cluster_passages_with_medoid
@@ -363,40 +458,55 @@ passages = [
 ]
 
 refined_passages = refine_cluster_passages_with_medoid(passages)
-# Each passage now contains 'refined_begin', 'refined_end', and 'refined_text'
+# Each passage now contains 'lcs_token_count', 'lcs_begin', 'lcs_end' and 'lcs_text'
 ```
 
-### 6.3 Re-Clustering Monster Components
+### 7.4 Re-Clustering Monster Components
 ```python
-from scripts.post_hoc_clustering import recluster_monster_cluster
+from scripts.post_hoc_clustering import recluster_monster_component
 
-cluster_record = {
-    "id": "tr-all-v1-24-c307",
-    "passages": [...],
-    "cluster_size": 42220
-}
-
-subclusters = recluster_monster_cluster(
-    cluster_record, 
-    max_gap_days=60, 
-    similarity_threshold=0.15
-)
-
-print(f"Broken into {len(subclusters)} coherent historical episodes.")
+# passages: list of dicts with at least "id", "date" (YYYY-MM-DD) and "text",
+# e.g. from read_cluster_passages(...).to_dict("records")
+subclusters = recluster_monster_component(passages, max_gap_days=60, min_tokens=6)
+print(f"Split into {len(subclusters)} sub-clusters.")
 ```
 
 ---
 
-## 7. Testing
+## 8. Testing
 
-A complete automated test suite is located in `tests/`:
+The automated test suite is in `tests/`:
 
 ```bash
-PYTHONPATH=. /Users/siclemat/pj/2026/impresso/impresso-reocr-cookbook/.venv/bin/pytest tests/
+PYTHONPATH=. pytest tests/                                     # 25 tests
+PYTHONPATH=. pytest tests/ --ignore=tests/test_s3_integration.py   # offline only
 ```
 
-- [`tests/test_lexicaloverlap.py`](tests/test_lexicaloverlap.py): Validates pairwise Jaccard metric, empty cluster handling, and sample stability.
-- [`tests/test_alignment_refinement.py`](tests/test_alignment_refinement.py): Tests tokenization offsets, LCS contiguous span extraction, and medoid selection.
-- [`tests/test_post_hoc_clustering.py`](tests/test_post_hoc_clustering.py): Tests temporal bisection, date parsing, and Louvain community splitting.
-- [`tests/test_two_phase_alignment.py`](tests/test_two_phase_alignment.py): Verifies collinear anchor chaining and OCR typo gap recovery on difficult historic examples.
-- [`tests/test_s3_integration.py`](tests/test_s3_integration.py): Live S3 integration tests validating data layouts in buckets `41-processed-data-staging` and `132-component-final`.
+`tests/conftest.py` mocks `dask`, `impresso_commons`, `impresso_essentials` and `docopt`, so unit tests do not need them; `test_lexicaloverlap.py` needs `pandas`.
+
+- [`tests/test_lexicaloverlap.py`](tests/test_lexicaloverlap.py): pairwise Jaccard metric, empty clusters, sampling stability.
+- [`tests/test_alignment_refinement.py`](tests/test_alignment_refinement.py): tokenization offsets, contiguous span extraction, medoid selection.
+- [`tests/test_post_hoc_clustering.py`](tests/test_post_hoc_clustering.py): temporal bisection, date parsing, Louvain splitting.
+- [`tests/test_two_phase_alignment.py`](tests/test_two_phase_alignment.py): collinear anchor chaining, OCR recovery between anchors and in leading/trailing gaps.
+- [`tests/test_dask_orchestration.py`](tests/test_dask_orchestration.py): per-cluster processing (currently with embedded passages, not the real record shape).
+- [`tests/test_compile_cluster_passages.py`](tests/test_compile_cluster_passages.py): bucketing, passage projection on the real `tr_passages` schema, selection thresholds.
+- [`tests/test_s3_integration.py`](tests/test_s3_integration.py): live S3 checks (skipped without `.env` credentials).
+
+---
+
+## 9. Full-Corpus Sandbox Run Results (2026-11-14)
+
+Executed on `s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/` across 256 hash buckets (`9.30 GB` compressed output in `results/refined/refined_clusters_b*.jsonl.bz2`):
+
+| Metric | Count |
+| :--- | ---: |
+| **Total clusters (output)** | 10,402,152 |
+| **Unsplit clusters** | 7,690,022 |
+| **Split parent clusters** | 930,924 |
+| **Sub-clusters (from split parents)** | 2,712,130 |
+| **Singletons (`size == 1`)** | 2,110,886 (2,110,663 from sub-clusters) |
+| **Multi-passage clusters (`size >= 2`)** | 8,291,266 |
+| **Total passages** | 23,480,319 |
+| **Mean cluster size / time delta** | 2.26 passages / 10.44 days |
+
+- Monster sub-clusters are trimmed against their medoid via `refine_cluster_passages_with_medoid`, populating `lcs_token_count`, `lcs_begin`, `lcs_end`, and `lcs_text` on each passage.

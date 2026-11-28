@@ -40,7 +40,10 @@ Options:
 import json
 import logging
 import os
+import tempfile
 import zlib
+
+import dask
 
 # botocore >= 1.36 sends CRC checksums on uploads by default, which the Switch
 # object store rejects (MissingContentLength on UploadPart). Only send them when
@@ -167,7 +170,14 @@ def run(
     logger.info("Reading %d passage files from s3://%s", len(files), input_glob)
     logger.info("Writing cluster view to %s (n_buckets=%d)", output_root, n_buckets)
 
-    cluster = LocalCluster(n_workers=n_workers, threads_per_worker=1)
+    tmp_dir = (
+        os.environ.get("DASK_TEMPORARY_DIRECTORY")
+        or os.environ.get("TMPDIR")
+        or tempfile.gettempdir()
+    )
+    os.makedirs(tmp_dir, exist_ok=True)
+    dask.config.set({"temporary-directory": tmp_dir})
+    cluster = LocalCluster(n_workers=n_workers, threads_per_worker=1, local_directory=tmp_dir)
     client = Client(cluster)
     logger.info("Dask dashboard: %s", client.dashboard_link)
     try:

@@ -15,11 +15,15 @@ Post-processing of the impresso historical newspaper corpus after text-reuse det
   - `passages_by_title_year.py` — regroup passages by title/year.
   - `post_hoc_clustering.py` — temporal-gap bisection + Louvain communities on a shared-word-run (longest contiguous match) graph.
   - `alignment_refinement.py` — two-phase alignment: collinear exact anchors, then OCR-tolerant gap matching.
-  - `dask_orchestration_refinement.py` — streaming S3 → refined `.jsonl.bz2` pipeline.
+  - `compile_cluster_passages.py` — regroups `tr_passages` into a cluster-centric Parquet view (bucketed by `crc32(cluster_id)`); input for refinement.
+  - `dask_orchestration_refinement.py` — distributed refinement pipeline reading the cluster-passage Parquet view (per-bucket or full), recomputing sub-cluster metadata, applying medoid alignment, and linking cross-episode sub-clusters.
+  - `link_cross_episode_clusters.py` — links sub-clusters sharing `parent_cluster_id` via medoid contiguous text overlap.
+  - `compute_refined_stats.py` — streams refined `.jsonl.bz2` outputs on S3 to compute corpus-wide summary statistics.
 - `tests/` — pytest suite; `conftest.py` mocks `dask`, `impresso_commons`, `impresso_essentials`, `docopt`, so unit tests run without them.
 - `notebooks/` — exploration; `explore_cluster_refinement.ipynb` is the current end-to-end demo (cluster `c307`).
 - `sample_data/` — small fixtures (`sample_monster_cluster_c307.json`, passim schema, sample JSONL).
 - Docs: `CLUSTER_REFINEMENT_README.md` (method), `HOWTO.md` (ops runbook), `NLP_REVISION_REPORT.md` (examples).
+- Data model of the S3 inputs (`tr_clusters`, `tr_passages`, `tr_doc_cluster_index`, ID formats): `CLUSTER_REFINEMENT_README.md` section 2. Outputs meant for indexing must match the impresso-pyindexing record shapes (`HOWTO.md` section 8).
 
 ## Commands
 
@@ -42,6 +46,7 @@ pytest tests/ --ignore=tests/test_s3_integration.py   # offline only
 ## Cautions
 
 - Never write to production S3 buckets from tests or notebooks; read-only access unless explicitly asked.
+- Test writes go to `s3://130-component-sandbox/textreuse/…`. S3 writes with botocore ≥ 1.36 need `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` (Switch rejects default checksums).
 - Never commit `.env` or credentials.
 - Don't commit generated artifacts (visualization HTML, logs, `.ipynb_checkpoints/`) unless asked — several are already tracked by mistake.
 - Notebook outputs can be large; clear them before committing unless they serve as documentation.
