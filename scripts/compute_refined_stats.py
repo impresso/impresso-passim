@@ -64,9 +64,18 @@ def _process_file(s3_path: str) -> Dict[str, Any]:
                 sum_lex += lex
 
                 for p in rec.get("passages", []):
-                    pid = p.get("id", "") if isinstance(p, dict) else str(p)
-                    if "-" in pid:
-                        papers[pid.split("-", 1)[0]] += 1
+                    if isinstance(p, dict):
+                        np_code = p.get("newspaper")
+                        if not np_code:
+                            ci_id = p.get("ci_id") or ""
+                            np_code = ci_id.split("-", 1)[0] if "-" in ci_id else ""
+                    else:
+                        s = str(p)
+                        parts = s.split("-")
+                        # Passage id format: c<n>-<NP>-<YYYY>-... or <NP>-<YYYY>-...
+                        np_code = parts[1] if len(parts) > 1 and parts[0].startswith("c") and parts[0][1:].isdigit() else (parts[0] if len(parts) > 1 else "")
+                    if np_code:
+                        papers[np_code] += 1
 
     return {
         "total": total,
