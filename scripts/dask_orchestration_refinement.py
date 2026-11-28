@@ -12,7 +12,7 @@ Options:
     --s3-view-input=<svi>       Path prefix to cluster-passage Parquet view. Defaults to `textreuse/textreuse_passim_v1-0-0/tr_clusters_with_passages/`.
     --s3-output-dir=<sod>       Output directory prefix on S3. Defaults to `textreuse/textreuse_passim_v1-0-0/results/refined/`.
     --bucket=<bkt>              Optional single bucket number to process (e.g. 14).
-    --max-gap-days=<mgd>        Maximum inactive temporal gap before splitting clusters into episodes [default: 60].
+    --max-gap-days=<mgd>        Maximum inactive temporal gap before splitting clusters into episodes [default: 45].
     --min-tokens=<mt>           Minimum contiguous matching tokens for Louvain community graph edges [default: 6].
     --n-workers=<nw>            Number of Dask local cluster workers [default: 8].
     --verbose                   Enable debug logging.
@@ -104,7 +104,7 @@ def _recompute_cluster_metadata(passages: List[Dict[str, Any]]) -> Dict[str, Any
 
 def process_cluster_record(
     cluster_record: Dict[str, Any],
-    max_gap_days: int = 60,
+    max_gap_days: int = 45,
     min_tokens: int = 6,
 ) -> List[Dict[str, Any]]:
     """Transform and refine a single cluster record using Dask map.
@@ -113,6 +113,7 @@ def process_cluster_record(
     - Runs Louvain community detection on drift sub-networks.
     - Applies medoid LCS boundary refinement to each resulting sub-cluster.
     - Recomputes sub-cluster metadata (dates, time_delta, doc_ids, newspapers).
+    - Links cross-episode sub-clusters and drops unlinked singletons.
 
     Returns:
         List of refined sub-cluster dictionaries ready for serialization.
@@ -123,9 +124,9 @@ def process_cluster_record(
         cluster_size = cluster_record.get("cluster_size", len(passages))
         time_delta = cluster_record.get("time_delta", cluster_record.get("cluster_time_delta", 0))
 
-        # Fast path: tight, cohesive clusters need no re-clustering
-        is_monster = (cluster_size > 100 or time_delta > 365)
-        if not is_monster:
+        # Fast path: tight, single-episode clusters need no re-clustering
+        needs_split = (cluster_size > 100 or time_delta > max_gap_days)
+        if not needs_split:
             # Still perform passage boundary refinement if passage text is embedded
             if passages and isinstance(passages[0], dict) and "text" in passages[0]:
                 passages = refine_cluster_passages_with_medoid(passages)
@@ -135,7 +136,7 @@ def process_cluster_record(
             cluster_record["subcluster_count"] = 1
             return [cluster_record]
 
-        # Monster cluster path: re-cluster into episodes and Louvain communities
+        # Multi-episode / monster cluster path: re-cluster into episodes and Louvain communities
         subclusters_passages = recluster_monster_component(
             passages,
             max_gap_days=max_gap_days,
@@ -156,7 +157,13 @@ def process_cluster_record(
             sc["is_monster_drift"] = True
             output_records.append(sc)
 
-        return link_cross_episodes(output_records)
+        linked = link_cross_episodes(output_records)
+        # Drop unlinked singletons (noise/outliers with neither episodic partner nor diachronic link)
+        return [
+            rec for rec in linked
+            if rec.get("cluster_size", len(rec.get("passages", []))) >= 2
+            or rec.get("related_cluster_ids")
+        ]
 
     except Exception as e:
         logger.error("Error processing cluster %s: %s", cluster_id, e)
@@ -185,7 +192,7 @@ def run_pipeline(
     s3_bucket: str,
     s3_view_input: str,
     s3_output_dir: str,
-    max_gap_days: int = 60,
+    max_gap_days: int = 45,
     min_tokens: int = 6,
     n_workers: int = 8,
     bucket: str = None,
@@ -267,7 +274,7 @@ def main():
     s3_view_input = args["--s3-view-input"] or "textreuse/textreuse_passim_v1-0-0/tr_clusters_with_passages/"
     s3_output_dir = args["--s3-output-dir"] or "textreuse/textreuse_passim_v1-0-0/results/refined/"
     bucket = args["--bucket"]
-    max_gap_days = int(args["--max-gap-days"] or 60)
+    max_gap_days = int(args["--max-gap-days"] or 45)
     min_tokens = int(args["--min-tokens"] or 6)
     n_workers = int(args["--n-workers"] or 8)
 

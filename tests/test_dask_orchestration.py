@@ -57,3 +57,23 @@ def test_group_partition_to_clusters():
     assert len(clusters[0]["passages"]) == 2
     assert clusters[1]["id"] == "c2"
     assert len(clusters[1]["passages"]) == 1
+
+
+def test_option_b_45d_drops_unlinked_keeps_linked_singletons():
+    shared = "le conseil federal a decide aujourd hui de convoquer l assemblee generale extraordinaire a berne"
+    cluster = {
+        "id": "tr-long-c2",
+        "cluster_size": 3,
+        "time_delta": 200,
+        "passages": [
+            {"id": "GDL-1900-01-01-a-i0001@0:90", "ci_id": "GDL-1900-01-01-a-i0001", "newspaper": "GDL", "date": "1900-01-01", "text": shared},
+            {"id": "JDG-1900-04-01-a-i0002@0:90", "ci_id": "JDG-1900-04-01-a-i0002", "newspaper": "JDG", "date": "1900-04-01", "text": shared},
+            {"id": "NZZ-1900-07-20-a-i0003@0:40", "ci_id": "NZZ-1900-07-20-a-i0003", "newspaper": "NZZ", "date": "1900-07-20", "text": "completely unrelated short boilerplate noise"},
+        ],
+    }
+    results = process_cluster_record(cluster, max_gap_days=45)
+    # The two linked singletons (>=12 shared tokens) are kept; the unlinked singleton is dropped
+    assert len(results) == 2
+    for r in results:
+        assert r["cluster_size"] == 1
+        assert r.get("related_cluster_ids")
