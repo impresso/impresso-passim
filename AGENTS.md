@@ -15,6 +15,7 @@ Post-processing of the impresso historical newspaper corpus after text-reuse det
   - `passages_by_title_year.py` — regroup passages by title/year.
   - `post_hoc_clustering.py` — temporal-gap bisection + Louvain communities on a shared-word-run (longest contiguous match) graph.
   - `alignment_refinement.py` — two-phase alignment: collinear exact anchors, then OCR-tolerant gap matching.
+  - `postprocess_passim.py` — **unified single-stage post-processing pipeline** reading raw passim `out.json/`, running 45-day refinement + Louvain + cross-episode linking + 2-phase medoid alignment, and emitting Solr-ready `tr_clusters/`, `tr_passages/` (preserving `pages`/`coords`), and `tr_doc_cluster_index/`.
   - `compile_cluster_passages.py` — regroups `tr_passages` into a cluster-centric Parquet view (bucketed by `crc32(cluster_id)`); input for refinement.
   - `dask_orchestration_refinement.py` — distributed refinement pipeline reading the cluster-passage Parquet view (per-bucket or full), recomputing sub-cluster metadata, applying medoid alignment, and linking cross-episode sub-clusters.
   - `link_cross_episode_clusters.py` — links sub-clusters sharing `parent_cluster_id` via medoid contiguous text overlap.

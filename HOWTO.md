@@ -4,9 +4,8 @@ Runbook for building the cluster-passage view and running the post-hoc cluster r
 
 > [!IMPORTANT]
 > **Status (Nov–Dec 2026)**
-> - `scripts/compile_cluster_passages.py` built the 256-bucket cluster-passage Parquet view on S3 (`130-component-sandbox`).
-> - `scripts/dask_orchestration_refinement.py` ran across all 256 buckets using the **45-day Strict Episodic Model** (`results/refined_v3_45d/`): `max_gap_days=45`, coverage-medoid two-phase OCR-tolerant trimming, cross-episode linking, and unlinked singleton removal. See [`REFINEMENT_SUMMARY.md`](REFINEMENT_SUMMARY.md) for full-corpus results.
-> - Exporting refined outputs back to the `impresso-pyindexing` Solr schema (`tr_clusters`, `tr_passages`, `tr_doc_cluster_index`) is still pending (see section 8).
+> - **New unified single-stage pipeline**: `scripts/postprocess_passim.py` reads raw passim `out.json/` directly (`components/passim_output/out.json/`), preserves `pages`/bounding-box coordinates, runs the **45-day Strict Episodic Model** + two-phase OCR-tolerant medoid trimming, and emits `impresso-pyindexing`-compatible `tr_clusters/`, `tr_passages/`, and `tr_doc_cluster_index/` in one pipeline (`--stage=all|bucket|refine|index`).
+> - Previous two-stage run (`compile_cluster_passages.py` + `dask_orchestration_refinement.py`) completed all 256 buckets into `results/refined_v3_45d/`. See [`REFINEMENT_SUMMARY.md`](REFINEMENT_SUMMARY.md) for full-corpus results.
 
 ---
 
