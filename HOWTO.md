@@ -3,9 +3,9 @@
 Runbook for building the cluster-passage view and running the post-hoc cluster refinement. For the method and the data model see [`CLUSTER_REFINEMENT_README.md`](CLUSTER_REFINEMENT_README.md) (section 2 describes the existing data in detail).
 
 > [!IMPORTANT]
-> **Status (Nov 2026)**
-> - `scripts/compile_cluster_passages.py` builds the 256-bucket cluster-passage Parquet view on S3 (`130-component-sandbox`).
-> - `scripts/dask_orchestration_refinement.py` now reads the cluster-passage Parquet view, supports per-bucket Slurm array execution (`--bucket=<N>`), recomputes sub-cluster metadata, runs medoid alignment, and links cross-episode sub-clusters.
+> **Status (Nov–Dec 2026)**
+> - `scripts/compile_cluster_passages.py` built the 256-bucket cluster-passage Parquet view on S3 (`130-component-sandbox`).
+> - `scripts/dask_orchestration_refinement.py` ran across all 256 buckets using the **45-day Strict Episodic Model** (`results/refined_v3_45d/`): `max_gap_days=45`, coverage-medoid two-phase OCR-tolerant trimming, cross-episode linking, and unlinked singleton removal. See [`REFINEMENT_SUMMARY.md`](REFINEMENT_SUMMARY.md) for full-corpus results.
 > - Exporting refined outputs back to the `impresso-pyindexing` Solr schema (`tr_clusters`, `tr_passages`, `tr_doc_cluster_index`) is still pending (see section 8).
 
 ---
@@ -174,11 +174,10 @@ The Dask dashboard of the local cluster is printed in the log (`Dask dashboard: 
 
 ## 7. Refinement Pipeline (`dask_orchestration_refinement.py`) — Remaining Open Items
 
-The pipeline now runs on the cluster-passage Parquet view (with recomputed sub-cluster metadata, `--min-tokens`, `SE_*` credential fallback, and `max_episode_size=500` sampling in Louvain community detection). Remaining items before production indexing:
+The pipeline runs on the cluster-passage Parquet view with `--max-gap-days=45`, `--min-tokens=6`, `SE_*` credential fallback, `max_episode_size=500` sampling in Louvain community detection, cross-episode linking, and unlinked singleton removal. Remaining items before production indexing:
 
-1. The monster rule `cluster_size > 100 or time_delta > 365` flags many small long-span clusters (e.g. 33 passages over 11 years).
-2. Per-cluster exceptions are still written into the output stream with `processing_error` without an aggregate error count at the end of a bucket run.
-3. Output records embed full passage dicts (for inspection and stats) and must be projected back to the Solr indexer shapes before production ingestion (section 8).
+1. Per-cluster exceptions are written into the output stream with `processing_error` without an aggregate error count at the end of a bucket run.
+2. Output records embed full passage dicts (for inspection and stats) and must be projected back to the Solr indexer shapes before production ingestion (section 8).
 
 ---
 

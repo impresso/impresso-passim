@@ -22,7 +22,7 @@ Post-processing of the impresso historical newspaper corpus after text-reuse det
 - `tests/` — pytest suite; `conftest.py` mocks `dask`, `impresso_commons`, `impresso_essentials`, `docopt`, so unit tests run without them.
 - `notebooks/` — exploration; `explore_cluster_refinement.ipynb` is the current end-to-end demo (cluster `c307`).
 - `sample_data/` — small fixtures (`sample_monster_cluster_c307.json`, passim schema, sample JSONL).
-- Docs: `CLUSTER_REFINEMENT_README.md` (method), `HOWTO.md` (ops runbook), `NLP_REVISION_REPORT.md` (examples).
+- Docs: `REFINEMENT_SUMMARY.md` (executive summary & full-corpus results), `CLUSTER_REFINEMENT_README.md` (method), `HOWTO.md` (ops runbook).
 - Data model of the S3 inputs (`tr_clusters`, `tr_passages`, `tr_doc_cluster_index`, ID formats): `CLUSTER_REFINEMENT_README.md` section 2. Outputs meant for indexing must match the impresso-pyindexing record shapes (`HOWTO.md` section 8).
 
 ## Commands

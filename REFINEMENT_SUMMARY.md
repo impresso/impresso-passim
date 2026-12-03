@@ -1,0 +1,92 @@
+# Text-Reuse Cluster & Passage Refinement — Summary
+
+This document summarizes the post-hoc refinement of the `impresso` historical newspaper text-reuse corpus (`textreuse_passim_v1-0-0`), the final **45-day Strict Episodic Model**, and the full-corpus results across all 256 buckets.
+
+For full algorithmic details see [`CLUSTER_REFINEMENT_README.md`](CLUSTER_REFINEMENT_README.md); for operational commands see [`HOWTO.md`](HOWTO.md).
+
+---
+
+## 1. Problem & Goal
+
+Raw `passim` text-reuse clusters suffer from two structural issues at corpus scale (200+ years, noisy OCR):
+
+1. **Transitive drift ("monster" clusters)**: recurring administrative, legal, or seasonal formulas chain unrelated articles across decades (e.g., `c307`: 42,220 passages spanning 141 years).
+2. **Coarse passage boundaries**: passim windows often bleed into adjacent headlines or paragraphs, while strict exact-match trimming breaks at the first OCR typo.
+
+The refinement separates **two distinct historical phenomena**:
+
+- **Episodic (synchronic) text reuse**: cross-newspaper circulation within a single news wave (consecutive passages separated by **≤ 45 days**).
+- **Long-term (diachronic) text reuse**: recurrences separated by **> 45 days** (reprints, anniversaries, recurring annual formulas), represented as explicit **cross-episode links** (`related_cluster_ids`) rather than merged into one giant cluster.
+
+---
+
+## 2. Final Refinement Method (45-Day Strict Episodic Model)
+
+Implemented in [`scripts/dask_orchestration_refinement.py`](scripts/dask_orchestration_refinement.py), [`scripts/post_hoc_clustering.py`](scripts/post_hoc_clustering.py), [`scripts/alignment_refinement.py`](scripts/alignment_refinement.py), and [`scripts/link_cross_episode_clusters.py`](scripts/link_cross_episode_clusters.py):
+
+1. **Cluster-passage Parquet view** (`compile_cluster_passages.py`): regroups 4,297 per-newspaper-year passage files into 256 `crc32(cluster_id)` buckets on S3.
+2. **Unified 45-day temporal splitting + Louvain community detection**:
+   - Any cluster with `time_delta > 45` days or `cluster_size > 100` is split at gaps `> 45` days into temporal episodes, then partitioned by Louvain communities on a $k$-mer-indexed contiguous-match graph (`min_tokens=6`, with deterministic sampling for episodes `> 500` passages).
+   - Tight single-episode clusters (`time_delta <= 45` and `cluster_size <= 100`) stay intact.
+3. **Cross-episode diachronic linking & noise removal**:
+   - Sub-clusters from the same parent whose medoids share **≥ 12 contiguous tokens** are linked via `related_cluster_ids` and `related_cluster_overlaps`.
+   - **Unlinked singletons** (`cluster_size == 1` with no `related_cluster_ids`) are dropped as drift/boilerplate noise. Linked singletons are retained as diachronic reprint anchors.
+4. **Coverage-medoid two-phase OCR-tolerant passage trimming**:
+   - Selects the cluster medoid by **token coverage/containment** (favoring the most complete witness rather than a shorter abridged edition).
+   - Aligns each passage to the medoid using length-weighted collinear exact anchors (Phase 1) + local bipartite fuzzy OCR recovery (Phase 2), storing tight reuse offsets in `lcs_begin`, `lcs_end`, and `lcs_text`.
+
+---
+
+## 3. Impact on Passage Trimming (Old vs. New Alignment)
+
+Measured on a 500-cluster sample (1,226 passages) from bucket 0:
+
+| Metric | Old Single-Span Trimming | New Two-Phase OCR-Tolerant Trimming |
+| :--- | ---: | ---: |
+| Passages trimmed (> 5 chars) | 55.0% (674 / 1,226) | **19.8%** (243 / 1,226) |
+| Median text removed (when trimmed) | 84.2% | **2.7%** |
+| Mean text removed (when trimmed) | 78.7% | **5.7%** |
+
+The new alignment eliminates catastrophic over-trimming at OCR typos and trims only genuine margin/headline bleed.
+
+---
+
+## 4. Full-Corpus Results (`refined_v3_45d`, All 256 Buckets)
+
+Computed across all 256 buckets (`s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/results/refined_v3_45d/`) with `scripts/compute_refined_stats.py`, compared against the earlier 365-day-gate / 60-day-gap run (`refined_v2`):
+
+| Metric | `refined_v2` (365d gate / 60d gap) | `refined_v3_45d` (Strict 45d) | Change |
+| :--- | ---: | ---: | ---: |
+| **Output clusters** | 10,402,152 | **9,723,321** | −678,831 (−6.5%) |
+| — Intact (unsplit) clusters | 7,690,022 | **7,252,842** | −437,180 |
+| — Sub-clusters | 2,712,130 | **2,470,479** | −241,651 |
+| **Singleton sub-clusters** | 2,110,663 *(linked + unlinked)* | **1,649,776** *(all linked)* | **−460,887 (−21.8%)** |
+| **Total passages** | 23,480,319 | **22,234,818** | **−1,245,501 (−5.3% noise dropped)** |
+| **Mean `time_delta` (days)** | 10.44 | **3.20** | **−69% tighter** |
+| **Max `time_delta` (days)** | 20,555 | **16,052** | −4,503 |
+| **Cluster size** (min / mean / max) | 1 / 2.26 / 8,114 | **1 / 2.29 / 10,201** | — |
+| **Distinct newspapers** | — | **130** | Top: `EXP` (3.10M), `IMP` (2.90M), `JDG` (2.54M), `GDL` (2.37M), `LLE` (2.01M) |
+
+---
+
+## 5. Concrete Examples (`refined_v3_45d`, Bucket 0)
+
+- **Intact episodic cluster + gentle trimming** (`tr-all-v1-24-c103079293687`, `size=5`, `time_delta=1d`, `EXP` 1913-08-23):
+  - `432 → 407 chars`: strips `'ETATS-UNIS '` at the head and `' leurs biens.\n'` at the tail while preserving the full wire dispatch.
+- **32-year reprint as linked diachronic episodes** (`tr-all-v1-24-c101685`):
+  - A serialized *feuilleton* excerpt published on `1985-04-23` (`sub1`) and reprinted on `2017-06-09` (`sub2`), cleanly separated and linked with a **31-token** verified match.
+- **Monster cluster decomposed into 45-day episodes** (`tr-all-v1-24-c143190`, `orig size=102`):
+  - Produces **60** kept sub-clusters (27 multi-passage episodes + 33 linked diachronic singletons; unlinked noise dropped), each spanning a tight window (`19d–112d` with no internal gap > 45d) and linked across years (`38–58` cross-episode links).
+
+---
+
+## 6. Interactive Inspection & Next Steps
+
+- **Browse interactively**:
+  ```bash
+  set -a && source .env && set +a
+  PYTHONPATH=. .venv/bin/python scripts/app_cluster_viz.py
+  ```
+  Opens at `http://127.0.0.1:7860`, pointed at `s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/results/refined_v3_45d/`.
+- **Next step — Solr / `impresso-pyindexing` export**:
+  Project `refined_v3_45d` back into indexer-compatible `tr_clusters`, `tr_passages` (restoring page/region coordinates and updating `cluster_id`/`connected_clusters`), and `tr_doc_cluster_index` once the new frontend schema for episodic clusters + `related_cluster_ids` is finalized.
