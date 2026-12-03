@@ -155,7 +155,7 @@ def _compute_cluster_stats(passages: List[Dict[str, Any]]) -> Dict[str, Any]:
     })
     passage_refs = [f"{p['ci_id']}@{p['begin']}:{p['end']}" for p in passages]
     texts = [p.get("text", "") for p in passages if p.get("text")]
-    overlap = round(lexicaloverlap(texts), 2) if len(texts) >= 2 else 100.0
+    overlap = round(lexicaloverlap(texts), 2) if len(texts) >= 2 else (100.0 if len(texts) == 1 else 0.0)
 
     return {
         "cluster_size": len(passages),
@@ -184,11 +184,11 @@ def refine_raw_cluster(
     if not passages:
         return [], []
 
-    # Ensure each passage has an `id` for clustering/alignment functions
+    # Derive stable short cluster ID once (avoids fragile `-c` splitting on custom prefixes)
+    base_short_cid = passages[0].get("short_cluster_id") or cluster_id.rsplit("-", 1)[-1]
     for p in passages:
         if not p.get("id"):
-            short_cid = p.get("short_cluster_id") or cluster_id.rsplit("-", 1)[-1]
-            p["id"] = f"{short_cid}-{p['ci_id']}@{p['begin']}:{p['end']}"
+            p["id"] = f"{base_short_cid}-{p['ci_id']}@{p['begin']}:{p['end']}"
 
     orig_stats = _compute_cluster_stats(passages)
     orig_size = len(passages)
@@ -200,6 +200,7 @@ def refine_raw_cluster(
         stats = _compute_cluster_stats(refined_ps)
         internal_clusters.append({
             "id": cluster_id,
+            "short_id": base_short_cid,
             "passages_dicts": refined_ps,
             "stats": stats,
             "parent_cluster_id": None,
@@ -217,6 +218,7 @@ def refine_raw_cluster(
             stats = _compute_cluster_stats(sc_passages)
             raw_subs.append({
                 "id": f"{cluster_id}-sub{idx + 1}",
+                "short_id": f"{base_short_cid}-sub{idx + 1}",
                 "parent_cluster_id": cluster_id,
                 "parent_cluster_size": orig_size,
                 "passages": sc_passages,
@@ -231,6 +233,7 @@ def refine_raw_cluster(
                 continue
             internal_clusters.append({
                 "id": rec["id"],
+                "short_id": rec["short_id"],
                 "passages_dicts": rec["passages"],
                 "stats": rec["stats"],
                 "parent_cluster_id": rec["parent_cluster_id"],
@@ -244,6 +247,7 @@ def refine_raw_cluster(
 
     for ic in internal_clusters:
         cid = ic["id"]
+        short_cid = ic["short_id"]
         stats = ic["stats"]
         c_doc: Dict[str, Any] = {
             "id": cid,
@@ -264,8 +268,6 @@ def refine_raw_cluster(
             c_doc["related_cluster_overlaps"] = ic["related_cluster_overlaps"]
         cluster_docs.append(c_doc)
 
-        short_cid = cid.split("-c", 1)[-1]
-        short_cid = f"c{short_cid}" if not short_cid.startswith("c") else short_cid
         for p in ic["passages_dicts"]:
             pages = p.get("pages")
             if pages is None and p.get("pages_json"):
@@ -333,7 +335,8 @@ def _list_input_files(input_path: str) -> List[str]:
         return sorted(
             os.path.join(input_path, f)
             for f in os.listdir(input_path)
-            if f.startswith("part-") or f.endswith((".json", ".jsonl", ".json.gz", ".jsonl.bz2"))
+            if not f.startswith(".")
+            and (f.startswith("part-") or f.endswith((".json", ".jsonl", ".json.gz", ".jsonl.bz2")))
         )
 
 
@@ -435,8 +438,75 @@ def run_refine_bucket(
     return n_clusters, n_passages
 
 
-def run_index_stage(output_path: str) -> int:
-    """Stage 3: build `tr_doc_cluster_index` from all `tr_passages/tr_passages_b*.jsonl.bz2`."""
+def _scan_passage_file_for_doc_clusters(args: Tuple[str, Optional[Dict[str, Any]]]) -> Dict[str, List[str]]:
+    """Read one `tr_passages_b*.jsonl.bz2` file and return `{ci_id: [cluster_ids]}`."""
+    fpath, out_opts = args
+    local_map: Dict[str, set] = defaultdict(set)
+    if fpath.startswith("s3://"):
+        import s3fs
+        fs = s3fs.S3FileSystem(**out_opts)
+        raw_ctx = fs.open(fpath[5:], "rb")
+    else:
+        raw_ctx = open(fpath, "rb")
+    with raw_ctx as raw:
+        with bz2.open(raw, "rt", encoding="utf-8") as gz:
+            for line in gz:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                ci_id = rec.get("ci_id")
+                cid = rec.get("cluster_id")
+                if ci_id and cid:
+                    local_map[ci_id].add(cid)
+    return {k: list(v) for k, v in local_map.items()}
+
+
+def enrich_passage_connected_clusters(
+    passage_docs: List[Dict[str, Any]],
+    doc_to_clusters: Dict[str, List[str]],
+) -> List[Dict[str, Any]]:
+    """Attach `connected_clusters` and `n_connected_clusters` to passage records."""
+    for p in passage_docs:
+        conn = doc_to_clusters.get(p.get("ci_id", ""), [])
+        p["connected_clusters"] = conn
+        p["n_connected_clusters"] = len(conn)
+    return passage_docs
+
+
+def _enrich_passage_file(args: Tuple[str, Optional[Dict[str, Any]], Dict[str, List[str]]]) -> int:
+    fpath, out_opts, doc_to_clusters = args
+    records: List[Dict[str, Any]] = []
+    if fpath.startswith("s3://"):
+        import s3fs
+        fs = s3fs.S3FileSystem(**out_opts)
+        with fs.open(fpath[5:], "rb") as raw:
+            with bz2.open(raw, "rt", encoding="utf-8") as gz:
+                for line in gz:
+                    if line.strip():
+                        records.append(json.loads(line))
+        enrich_passage_connected_clusters(records, doc_to_clusters)
+        with fs.open(fpath[5:], "wb") as raw:
+            with bz2.open(raw, "wt", encoding="utf-8") as gz:
+                for rec in records:
+                    gz.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    else:
+        with open(fpath, "rb") as raw:
+            with bz2.open(raw, "rt", encoding="utf-8") as gz:
+                for line in gz:
+                    if line.strip():
+                        records.append(json.loads(line))
+        enrich_passage_connected_clusters(records, doc_to_clusters)
+        with open(fpath, "wb") as raw:
+            with bz2.open(raw, "wt", encoding="utf-8") as gz:
+                for rec in records:
+                    gz.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return len(records)
+
+
+def run_index_stage(output_path: str, n_workers: int = 8, enrich_passages: bool = True) -> int:
+    """Stage 3: build `tr_doc_cluster_index` in parallel and enrich `tr_passages` with `connected_clusters`."""
+    from concurrent.futures import ProcessPoolExecutor
+
     out_opts = _storage_options(output_path)
     passages_prefix = f"{output_path.rstrip('/')}/tr_passages"
 
@@ -452,35 +522,43 @@ def run_index_stage(output_path: str) -> int:
         )
 
     by_doc: Dict[str, set] = defaultdict(set)
-    for fpath in files:
-        if fpath.startswith("s3://"):
-            import s3fs
-            fs = s3fs.S3FileSystem(**out_opts)
-            raw_ctx = fs.open(fpath[5:], "rb")
-        else:
-            raw_ctx = open(fpath, "rb")
-        with raw_ctx as raw:
-            with bz2.open(raw, "rt", encoding="utf-8") as gz:
-                for line in gz:
-                    if not line.strip():
-                        continue
-                    rec = json.loads(line)
-                    by_doc[rec["ci_id"]].add(rec["cluster_id"])
+    workers = max(1, min(n_workers, len(files))) if files else 1
+    if workers == 1:
+        for fpath in files:
+            for ci_id, cids in _scan_passage_file_for_doc_clusters((fpath, out_opts)).items():
+                by_doc[ci_id].update(cids)
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for partial in pool.map(_scan_passage_file_for_doc_clusters, [(f, out_opts) for f in files]):
+                for ci_id, cids in partial.items():
+                    by_doc[ci_id].update(cids)
+
+    doc_to_clusters = {ci_id: sorted(cids) for ci_id, cids in by_doc.items()}
 
     idx_out = f"{output_path.rstrip('/')}/tr_doc_cluster_index/tr_doc_cluster_index-0000.jsonl.bz2"
     with _open_write(idx_out, out_opts) as raw:
         with bz2.open(raw, "wt", encoding="utf-8") as gz:
-            for ci_id in sorted(by_doc):
+            for ci_id in sorted(doc_to_clusters):
                 parts = ci_id.split("-")
                 title_year = f"{parts[0]}-{parts[1]}" if len(parts) >= 2 else parts[0]
                 gz.write(json.dumps({
                     "docid": ci_id,
-                    "clusters": str(sorted(by_doc[ci_id])),
+                    "clusters": str(doc_to_clusters[ci_id]),
                     "title_year": title_year,
                 }) + "\n")
 
-    logger.info("Stage 3 (index): wrote %d doc-cluster index records to %s", len(by_doc), idx_out)
-    return len(by_doc)
+    logger.info("Stage 3 (index): wrote %d doc-cluster index records to %s", len(doc_to_clusters), idx_out)
+
+    if enrich_passages and files:
+        if workers == 1:
+            for fpath in files:
+                _enrich_passage_file((fpath, out_opts, doc_to_clusters))
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(_enrich_passage_file, [(f, out_opts, doc_to_clusters) for f in files]))
+        logger.info("Stage 3 (index): enriched %d passage files with connected_clusters", len(files))
+
+    return len(doc_to_clusters)
 
 
 def main() -> None:
@@ -525,7 +603,7 @@ def main() -> None:
                     continue
 
     if stage in ("all", "index"):
-        run_index_stage(output_path)
+        run_index_stage(output_path, n_workers=n_workers)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import tempfile
 
 from scripts.postprocess_passim import (
     build_doc_cluster_index_records,
+    enrich_passage_connected_clusters,
     normalize_passim_record,
     refine_raw_cluster,
 )
@@ -78,3 +79,10 @@ def test_refine_raw_cluster_splits_45d_links_and_drops_unlinked_singletons():
     assert len(idx_docs) == 2
     assert idx_docs[0]["docid"] == "EXP-1900-01-01-a-i0001"
     assert idx_docs[0]["title_year"] == "EXP-1900"
+
+    # Enrich passages with connected_clusters & n_connected_clusters
+    doc_map = {"EXP-1900-01-01-a-i0001": ["tr-all-v1-24-c99-sub1", "tr-all-v1-24-c500"]}
+    enrich_passage_connected_clusters(p_docs, doc_map)
+    exp_p = next(p for p in p_docs if p["ci_id"] == "EXP-1900-01-01-a-i0001")
+    assert exp_p["connected_clusters"] == ["tr-all-v1-24-c99-sub1", "tr-all-v1-24-c500"]
+    assert exp_p["n_connected_clusters"] == 2
