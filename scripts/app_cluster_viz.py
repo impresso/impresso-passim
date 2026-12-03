@@ -22,13 +22,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DEFAULT_BUCKET = "130-component-sandbox"
-DEFAULT_PREFIX = "textreuse/textreuse_passim_v1-0-0/results/refined"
+DEFAULT_PREFIX = os.environ.get("REFINED_PREFIX", "textreuse/textreuse_passim_v1-0-0/results/refined_v3_45d")
 
 
 def _s3_client():
     return boto3.client(
         "s3",
-        endpoint_url=os.environ.get("S3_ENDPOINT", "https://os.zhdk.cloud.switch.ch/"),
+        endpoint_url=os.environ.get("SE_HOST_URL") or os.environ.get("S3_ENDPOINT", "https://os.zhdk.cloud.switch.ch/"),
+        aws_access_key_id=os.environ.get("SE_ACCESS_KEY") or os.environ.get("AWS_ACCESS_KEY_ID"),
+        aws_secret_access_key=os.environ.get("SE_SECRET_KEY") or os.environ.get("AWS_SECRET_ACCESS_KEY"),
     )
 
 
