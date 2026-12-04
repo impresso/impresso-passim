@@ -86,3 +86,106 @@ def test_refine_raw_cluster_splits_45d_links_and_drops_unlinked_singletons():
     exp_p = next(p for p in p_docs if p["ci_id"] == "EXP-1900-01-01-a-i0001")
     assert exp_p["connected_clusters"] == ["tr-all-v1-24-c99-sub1", "tr-all-v1-24-c500"]
     assert exp_p["n_connected_clusters"] == 2
+
+
+def test_large_episode_unmatched_passages_stay_singletons():
+    """Above max_episode_size, unrelated unmatched passages must not merge into one community."""
+    from scripts.post_hoc_clustering import partition_by_lcs_communities
+
+    # With 502 sorted IDs and max_episode_size=500, int(i * 502 / 500) omits
+    # indices 250 and 501, so both unrelated passages land in `unmatched`.
+    passages = [
+        {"id": f"p{i:04d}", "text": "one two three four five six seven"}
+        for i in range(502)
+    ]
+    passages[250]["text"] = "alpha"
+    passages[501]["text"] = "omega"
+
+    communities = partition_by_lcs_communities(passages, min_tokens=6, max_episode_size=500)
+    sizes = sorted(len(c) for c in communities)
+    assert sizes == [1, 1, 500]
+
+
+def test_chained_anchors_disjoint_in_both_passages():
+    """Anchor chaining must not reuse the same tokens in passage A."""
+    from scripts.alignment_refinement import find_chained_contiguous_spans
+
+    chain = find_chained_contiguous_spans(
+        "one two three tail",
+        "one two three x one two three y",
+        min_anchor_tokens=3,
+    )
+    assert sum(a["length"] for a in chain) == 3
+    for prev, curr in zip(chain, chain[1:]):
+        assert prev["end_a"] <= curr["start_a"]
+        assert prev["end_b"] <= curr["start_b"]
+
+
+def test_candidate_filter_handles_punctuation():
+    """Candidate k-mer filter must tokenize with \\w+ so punctuation does not drop genuine matches."""
+    from scripts.post_hoc_clustering import partition_by_lcs_communities
+
+    passages = [
+        {"id": "p1", "text": "one two three four five six"},
+        {"id": "p2", "text": "one, two three four five six"},
+        {"id": "p3", "text": "completely unrelated text here now"},
+    ]
+    communities = partition_by_lcs_communities(passages, min_tokens=6)
+    member_sets = sorted(sorted(p["id"] for p in c) for c in communities)
+    assert member_sets == [["p1", "p2"], ["p3"]]
+
+
+def test_chained_anchors_flushes_end_of_passage_a():
+    """Exact runs ending at the last token of passage A must be flushed."""
+    from scripts.alignment_refinement import find_chained_contiguous_spans
+
+    fwd = find_chained_contiguous_spans("one two three", "one two three tail", min_anchor_tokens=3)
+    rev = find_chained_contiguous_spans("one two three tail", "one two three", min_anchor_tokens=3)
+    assert sum(a["length"] for a in fwd) == 3
+    assert sum(a["length"] for a in rev) == 3
+
+
+def test_community_member_order_is_sorted_by_id():
+    """Community members must be emitted in deterministic ID order."""
+    from scripts.post_hoc_clustering import partition_by_lcs_communities
+
+    passages = [
+        {"id": f"p{i}", "text": "alpha beta gamma delta epsilon zeta"}
+        for i in [5, 2, 4, 1, 3, 0]
+    ]
+    communities = partition_by_lcs_communities(passages, min_tokens=6)
+    assert len(communities) == 1
+    assert [p["id"] for p in communities[0]] == ["p0", "p1", "p2", "p3", "p4", "p5"]
+
+
+def test_louvain_membership_is_independent_of_python_hash_seed():
+    """Louvain communities must be identical across different PYTHONHASHSEED values."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import json; "
+        "from scripts.post_hoc_clustering import partition_by_lcs_communities; "
+        "edges = [f'e{i}a e{i}b e{i}c e{i}d e{i}e e{i}f' for i in range(8)]; "
+        "passages = [{'id': f'c{i}', 'text': f'{edges[i]} {edges[(i + 1) % 8]}'} for i in range(8)]; "
+        "passages += [{'id': f'iso{i:02d}', 'text': f'unique{i}'} for i in range(30)]; "
+        "comms = partition_by_lcs_communities(passages, min_tokens=6, seed=42); "
+        "print(json.dumps([[p['id'] for p in c] for c in comms]))"
+    )
+
+    outputs = []
+    for hash_seed in ("1", "999"):
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = hash_seed
+        env["PYTHONPATH"] = "."
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        outputs.append(res.stdout.strip())
+
+    assert outputs[0] == outputs[1]

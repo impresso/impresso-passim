@@ -474,33 +474,52 @@ def enrich_passage_connected_clusters(
 
 
 def _enrich_passage_file(args: Tuple[str, Optional[Dict[str, Any]], Dict[str, List[str]]]) -> int:
-    fpath, out_opts, doc_to_clusters = args
-    records: List[Dict[str, Any]] = []
+    """Stream-enrich a single passage shard with `connected_clusters` and replace atomically."""
+    import tempfile
+
+    fpath, out_opts, shard_doc_to_clusters = args
+    count = 0
     if fpath.startswith("s3://"):
         import s3fs
         fs = s3fs.S3FileSystem(**out_opts)
-        with fs.open(fpath[5:], "rb") as raw:
-            with bz2.open(raw, "rt", encoding="utf-8") as gz:
-                for line in gz:
-                    if line.strip():
-                        records.append(json.loads(line))
-        enrich_passage_connected_clusters(records, doc_to_clusters)
-        with fs.open(fpath[5:], "wb") as raw:
-            with bz2.open(raw, "wt", encoding="utf-8") as gz:
-                for rec in records:
-                    gz.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".jsonl.bz2")
+        os.close(tmp_fd)
+        try:
+            with fs.open(fpath[5:], "rb") as raw_in, bz2.open(raw_in, "rt", encoding="utf-8") as gz_in:
+                with open(tmp_path, "wb") as raw_out, bz2.open(raw_out, "wt", encoding="utf-8") as gz_out:
+                    for line in gz_in:
+                        if not line.strip():
+                            continue
+                        rec = json.loads(line)
+                        conn = shard_doc_to_clusters.get(rec.get("ci_id", ""), [])
+                        rec["connected_clusters"] = conn
+                        rec["n_connected_clusters"] = len(conn)
+                        gz_out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        count += 1
+            fs.put_file(tmp_path, fpath[5:])
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
     else:
-        with open(fpath, "rb") as raw:
-            with bz2.open(raw, "rt", encoding="utf-8") as gz:
-                for line in gz:
-                    if line.strip():
-                        records.append(json.loads(line))
-        enrich_passage_connected_clusters(records, doc_to_clusters)
-        with open(fpath, "wb") as raw:
-            with bz2.open(raw, "wt", encoding="utf-8") as gz:
-                for rec in records:
-                    gz.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    return len(records)
+        tmp_path = f"{fpath}.tmp.{os.getpid()}"
+        try:
+            with open(fpath, "rb") as raw_in, bz2.open(raw_in, "rt", encoding="utf-8") as gz_in:
+                with open(tmp_path, "wb") as raw_out, bz2.open(raw_out, "wt", encoding="utf-8") as gz_out:
+                    for line in gz_in:
+                        if not line.strip():
+                            continue
+                        rec = json.loads(line)
+                        conn = shard_doc_to_clusters.get(rec.get("ci_id", ""), [])
+                        rec["connected_clusters"] = conn
+                        rec["n_connected_clusters"] = len(conn)
+                        gz_out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        count += 1
+            os.replace(tmp_path, fpath)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+    return count
 
 
 def run_index_stage(output_path: str, n_workers: int = 8, enrich_passages: bool = True) -> int:
@@ -522,14 +541,21 @@ def run_index_stage(output_path: str, n_workers: int = 8, enrich_passages: bool 
         )
 
     by_doc: Dict[str, set] = defaultdict(set)
+    shard_docs: Dict[str, List[str]] = {}
     workers = max(1, min(n_workers, len(files))) if files else 1
     if workers == 1:
         for fpath in files:
-            for ci_id, cids in _scan_passage_file_for_doc_clusters((fpath, out_opts)).items():
+            partial = _scan_passage_file_for_doc_clusters((fpath, out_opts))
+            shard_docs[fpath] = list(partial.keys())
+            for ci_id, cids in partial.items():
                 by_doc[ci_id].update(cids)
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            for partial in pool.map(_scan_passage_file_for_doc_clusters, [(f, out_opts) for f in files]):
+            for fpath, partial in zip(
+                files,
+                pool.map(_scan_passage_file_for_doc_clusters, [(f, out_opts) for f in files]),
+            ):
+                shard_docs[fpath] = list(partial.keys())
                 for ci_id, cids in partial.items():
                     by_doc[ci_id].update(cids)
 
@@ -550,12 +576,16 @@ def run_index_stage(output_path: str, n_workers: int = 8, enrich_passages: bool 
     logger.info("Stage 3 (index): wrote %d doc-cluster index records to %s", len(doc_to_clusters), idx_out)
 
     if enrich_passages and files:
+        tasks = [
+            (fpath, out_opts, {ci_id: doc_to_clusters[ci_id] for ci_id in shard_docs.get(fpath, ())})
+            for fpath in files
+        ]
         if workers == 1:
-            for fpath in files:
-                _enrich_passage_file((fpath, out_opts, doc_to_clusters))
+            for task in tasks:
+                _enrich_passage_file(task)
         else:
             with ProcessPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(_enrich_passage_file, [(f, out_opts, doc_to_clusters) for f in files]))
+                list(pool.map(_enrich_passage_file, tasks))
         logger.info("Stage 3 (index): enriched %d passage files with connected_clusters", len(files))
 
     return len(doc_to_clusters)

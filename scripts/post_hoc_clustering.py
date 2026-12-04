@@ -66,10 +66,11 @@ def split_by_temporal_episodes(
 
 def _candidate_pairs_by_kmer(passages: List[Dict], k: int) -> set:
     """Return unique (i, j) index pairs (i < j) sharing at least one word k-gram."""
+    import re
     from collections import defaultdict
     index = defaultdict(list)
     for idx, p in enumerate(passages):
-        words = (p.get("text") or "").lower().split()
+        words = re.findall(r"\w+", (p.get("text") or "").lower())
         if len(words) < k:
             continue
         seen_kgrams = set()
@@ -144,8 +145,18 @@ def partition_by_lcs_communities(
             else:
                 unmatched.append(p)
         if unmatched:
-            communities.append(unmatched)
-        return communities
+            # Recluster unmatched passages on their own evidence so unrelated
+            # passages become individual singletons instead of a false community.
+            communities.extend(
+                partition_by_lcs_communities(
+                    unmatched,
+                    min_tokens=min_tokens,
+                    resolution=resolution,
+                    seed=seed,
+                    max_episode_size=max_episode_size,
+                )
+            )
+        return [sorted(comm, key=lambda p: p.get("id", "")) for comm in communities]
 
     G = nx.Graph()
     passage_by_id = {}
@@ -169,21 +180,27 @@ def partition_by_lcs_communities(
     result_clusters: List[List[Dict]] = []
 
     # First, handle disconnected components (spurious bridges were removed)
-    for comp in nx.connected_components(G):
+    for comp in sorted(nx.connected_components(G), key=lambda c: min(c)):
         if len(comp) == 1:
             # Singleton (spurious match that shared < min_tokens with everything else)
-            result_clusters.append([passage_by_id[pid] for pid in comp])
+            result_clusters.append([passage_by_id[pid] for pid in sorted(comp)])
             continue
 
-        subG = G.subgraph(comp)
+        sorted_comp = sorted(comp)
+        subG = nx.Graph()
+        subG.add_nodes_from(sorted_comp)
+        for u, v, data in sorted(
+            (min(u, v), max(u, v), d) for u, v, d in G.subgraph(sorted_comp).edges(data=True)
+        ):
+            subG.add_edge(u, v, **data)
         communities = louvain_communities(
             subG,
             weight="weight",
             resolution=resolution,
             seed=seed,
         )
-        for comm in communities:
-            sub_passages = [passage_by_id[pid] for pid in comm]
+        for comm in sorted(communities, key=lambda c: min(c)):
+            sub_passages = [passage_by_id[pid] for pid in sorted(comm)]
             result_clusters.append(sub_passages)
 
     return result_clusters

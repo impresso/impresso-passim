@@ -80,6 +80,18 @@ def find_chained_contiguous_spans(
                 "length": length,
             })
 
+    # Flush runs ending on the last row (end of passage A) before the last column
+    for j in range(1, len_b):
+        if dp[len_a][j] >= min_anchor_tokens:
+            length = dp[len_a][j]
+            raw_anchors.append({
+                "start_a": len_a - length,
+                "end_a": len_a,
+                "start_b": j - length,
+                "end_b": j,
+                "length": length,
+            })
+
     raw_anchors.sort(key=lambda m: (m["start_a"], m["start_b"]))
 
     # Deduplicate / prune sub-runs contained within larger anchors
@@ -100,13 +112,16 @@ def find_chained_contiguous_spans(
     # Enforce collinearity (monotonic progression in both texts)
     # Weight anchors by their token length so longer exact matches are strongly prioritized
     # over scattered short coincidences.
-    filtered_anchors.sort(key=lambda x: x["start_a"])
+    filtered_anchors.sort(key=lambda x: (x["start_a"], x["start_b"], -x["length"]))
     dp_chain = [a["length"] for a in filtered_anchors]
     parent = [-1] * len(filtered_anchors)
 
     for i in range(len(filtered_anchors)):
         for j in range(i):
-            if filtered_anchors[j]["end_b"] <= filtered_anchors[i]["start_b"]:
+            if (
+                filtered_anchors[j]["end_a"] <= filtered_anchors[i]["start_a"]
+                and filtered_anchors[j]["end_b"] <= filtered_anchors[i]["start_b"]
+            ):
                 if dp_chain[j] + filtered_anchors[i]["length"] > dp_chain[i]:
                     dp_chain[i] = dp_chain[j] + filtered_anchors[i]["length"]
                     parent[i] = j
@@ -397,13 +412,19 @@ def refine_cluster_passages_with_medoid(
         r["lcs_text"] = r.get("text")
         return [r]
 
-    # Sample if cluster is very large to determine the medoid quickly
+    # Sample if cluster is very large to determine the medoid quickly.
+    # Sort deterministically first so sampling and tied medoid scores never
+    # depend on input order or Python's hash seed.
     import random
 
-    sample_pool = records
-    if len(records) > max_medoid_samples:
+    ordered_records = sorted(
+        records,
+        key=lambda r: (str(r.get("id", "")), str(r.get("ci_id", "")), int(r.get("begin") or 0)),
+    )
+    sample_pool = ordered_records
+    if len(ordered_records) > max_medoid_samples:
         rng = random.Random(42)
-        sample_pool = rng.sample(records, max_medoid_samples)
+        sample_pool = rng.sample(ordered_records, max_medoid_samples)
 
     token_sets = [
         set(re.sub(r'[().,;:!0-9"{}\][»«]', "", r.get("text", "")).lower().split())
