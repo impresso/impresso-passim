@@ -173,6 +173,13 @@ flowchart TD
 >
 > The result is a more reliable representation of how newspaper content circulated, was reproduced, and changed over time.
 
+> [!NOTE]
+> **Determinism & Edge-Case Guarantees (Dec 2026)**
+> - **Large episodes (`> 500` passages)**: passages that do not match any sampled community medoid are recursively reclustered on their own evidence rather than merged into a catch-all group, so unrelated passages remain individual singletons.
+> - **Punctuation-safe candidate filtering**: the $k$-mer candidate index tokenizes with `\w+` (matching `tokenize_with_offsets`), preventing punctuation from dropping genuine reuse edges.
+> - **Two-phase anchor chaining**: exact runs are flushed at both matrix boundaries (last column and last row), and collinear chaining enforces disjointness in **both** passages (`end_a <= start_a` and `end_b <= start_b`).
+> - **Hash-seed-independent Louvain & medoid selection**: component subgraphs are built with sorted nodes and edges before calling `louvain_communities`, and medoid candidates are sorted by stable passage ID, ensuring identical outputs across `PYTHONHASHSEED` values.
+
 ---
 
 ## 4. Temporal Episode Decomposition & Cross-Episode Linkage (`scripts/post_hoc_clustering.py`)

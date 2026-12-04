@@ -3,13 +3,59 @@
 Runbook for building the cluster-passage view and running the post-hoc cluster refinement. For the method and the data model see [`CLUSTER_REFINEMENT_README.md`](CLUSTER_REFINEMENT_README.md) (section 2 describes the existing data in detail).
 
 > [!IMPORTANT]
-> **Status (Nov–Dec 2026)**
-> - **New unified single-stage pipeline**: `scripts/postprocess_passim.py` reads raw passim `out.json/` directly (`components/passim_output/out.json/`), preserves `pages`/bounding-box coordinates, runs the **45-day Strict Episodic Model** + two-phase OCR-tolerant medoid trimming, and emits `impresso-pyindexing`-compatible `tr_clusters/`, `tr_passages/`, and `tr_doc_cluster_index/` in one pipeline (`--stage=all|bucket|refine|index`).
-> - Previous two-stage run (`compile_cluster_passages.py` + `dask_orchestration_refinement.py`) completed all 256 buckets into `results/refined_v3_45d/`. See [`REFINEMENT_SUMMARY.md`](REFINEMENT_SUMMARY.md) for full-corpus results.
+> **Status (Dec 2026)**
+> - **Unified single-stage pipeline (`scripts/postprocess_passim.py`) — completed full-corpus sandbox run (`unified_v1`)**: reads raw passim `out.json/` (`4,323` files), preserves `pages`/bounding-box coordinates, runs the **45-day Strict Episodic Model** + two-phase OCR-tolerant medoid trimming, and emits `impresso-pyindexing`-compatible `tr_clusters/` (9.66M clusters), `tr_passages/` (21.74M passages, enriched with `connected_clusters`), and `tr_doc_cluster_index/` (10.43M docs) in **~1h 53m** on 30 CPUs (`s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/unified_v1/`).
+> - Legacy two-stage flow (`compile_cluster_passages.py` + `dask_orchestration_refinement.py`) is retained for reference (`results/refined_v3_45d/`). See [`REFINEMENT_SUMMARY.md`](REFINEMENT_SUMMARY.md) for full-corpus results.
 
 ---
 
-## 1. Data Flow
+## 1. Data Flow (Unified Pipeline)
+
+```
+s3://41-processed-data-staging/textreuse/textreuse_passim_v1-0-0/components/passim_output/out.json/
+        │  (4,323 raw passim part-*.json files with pages/coords)
+        ▼
+  Stage 1: scripts/postprocess_passim.py --stage=bucket   (~3 min, 24 workers)
+        │  → <output>/_buckets/passages/bucket=<0..255>/*.parquet
+        ▼
+  Stage 2: scripts/postprocess_passim.py --stage=refine   (~1h 41m, 28-way parallel)
+        │  → <output>/tr_clusters/tr_clusters_b<0..255>.jsonl.bz2
+        │  → <output>/tr_passages/tr_passages_b<0..255>.jsonl.bz2
+        ▼
+  Stage 3: scripts/postprocess_passim.py --stage=index    (~9.5 min, 24 workers)
+           → <output>/tr_doc_cluster_index/tr_doc_cluster_index-0000.jsonl.bz2
+           → stream-enriches tr_passages_b*.jsonl.bz2 with connected_clusters
+```
+
+### Running the Unified Pipeline (30-CPU Server)
+
+```bash
+set -a && source .env && set +a
+export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
+export PYTHONPATH=.
+
+INPUT="s3://41-processed-data-staging/textreuse/textreuse_passim_v1-0-0/components/passim_output/out.json"
+OUTPUT="s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/unified_v1"
+
+# Stage 1: bucket raw passim out.json (~3 min)
+.venv/bin/python scripts/postprocess_passim.py \
+  --stage=bucket --input-path="$INPUT" --output-path="$OUTPUT" \
+  --n-buckets=256 --n-workers=24 --log-file=logs/unified_v1_stage1.log
+
+# Stage 2: refine 256 buckets in parallel (~1h 41m)
+seq 0 255 | xargs -n 1 -P 28 -I {} bash -c '
+  .venv/bin/python scripts/postprocess_passim.py \
+    --stage=refine --output-path="$OUTPUT" --bucket="$1" \
+    --max-gap-days=45 --min-tokens=6 --log-file="logs/unified_v1_b$1.log"
+' _ {}
+
+# Stage 3: build tr_doc_cluster_index & enrich tr_passages (~9.5 min)
+.venv/bin/python scripts/postprocess_passim.py \
+  --stage=index --output-path="$OUTPUT" --n-workers=24 --log-file=logs/unified_v1_stage3.log
+```
+
+### Legacy Two-Stage Data Flow (Reference)
 
 ```
 s3://41-processed-data-staging/textreuse/textreuse_passim_v1-0-0/results/      (read-only inputs)
@@ -75,8 +121,8 @@ PYTHONPATH=.            # scripts import each other as scripts.<module>
 ## 4. Tests
 
 ```bash
-PYTHONPATH=. pytest tests/ -q                                       # 25 tests
-PYTHONPATH=. pytest tests/ -q --ignore=tests/test_s3_integration.py   # offline
+PYTHONPATH=. pytest tests/ -q                                       # all tests (incl. S3 if .env set)
+PYTHONPATH=. pytest tests/ -q --ignore=tests/test_s3_integration.py   # 37 offline tests
 ```
 
 ---

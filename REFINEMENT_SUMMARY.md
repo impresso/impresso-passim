@@ -22,18 +22,15 @@ The refinement separates **two distinct historical phenomena**:
 
 ## 2. Final Refinement Method (45-Day Strict Episodic Model)
 
-Implemented in [`scripts/dask_orchestration_refinement.py`](scripts/dask_orchestration_refinement.py), [`scripts/post_hoc_clustering.py`](scripts/post_hoc_clustering.py), [`scripts/alignment_refinement.py`](scripts/alignment_refinement.py), and [`scripts/link_cross_episode_clusters.py`](scripts/link_cross_episode_clusters.py):
+Implemented as a **unified single-stage pipeline** in [`scripts/postprocess_passim.py`](scripts/postprocess_passim.py) (reusing [`scripts/post_hoc_clustering.py`](scripts/post_hoc_clustering.py), [`scripts/alignment_refinement.py`](scripts/alignment_refinement.py), and [`scripts/link_cross_episode_clusters.py`](scripts/link_cross_episode_clusters.py)):
 
-1. **Cluster-passage Parquet view** (`compile_cluster_passages.py`): regroups 4,297 per-newspaper-year passage files into 256 `crc32(cluster_id)` buckets on S3.
-2. **Unified 45-day temporal splitting + Louvain community detection**:
-   - Any cluster with `time_delta > 45` days or `cluster_size > 100` is split at gaps `> 45` days into temporal episodes, then partitioned by Louvain communities on a $k$-mer-indexed contiguous-match graph (`min_tokens=6`, with deterministic sampling for episodes `> 500` passages).
+1. **Stage 1 — Bucketing raw passim output** (`--stage=bucket`): reads raw passim `out.json/` (`4,323` files, preserving `pages`/bounding-box `coords`) and partitions passages into 256 `crc32(cluster_id)` Parquet buckets on S3.
+2. **Stage 2 — Unified 45-day temporal splitting + Louvain + medoid trimming** (`--stage=refine`):
+   - Any cluster with `time_delta > 45` days or `cluster_size > 100` is split at gaps `> 45` days into temporal episodes, then partitioned by deterministic Louvain communities on a `\w+` $k$-mer-indexed contiguous-match graph (`min_tokens=6`, with deterministic sampling and recursive reclustering of unmatched passages for episodes `> 500` passages).
    - Tight single-episode clusters (`time_delta <= 45` and `cluster_size <= 100`) stay intact.
-3. **Cross-episode diachronic linking & noise removal**:
-   - Sub-clusters from the same parent whose medoids share **≥ 12 contiguous tokens** are linked via `related_cluster_ids` and `related_cluster_overlaps`.
-   - **Unlinked singletons** (`cluster_size == 1` with no `related_cluster_ids`) are dropped as drift/boilerplate noise. Linked singletons are retained as diachronic reprint anchors.
-4. **Coverage-medoid two-phase OCR-tolerant passage trimming**:
-   - Selects the cluster medoid by **token coverage/containment** (favoring the most complete witness rather than a shorter abridged edition).
-   - Aligns each passage to the medoid using length-weighted collinear exact anchors (Phase 1) + local bipartite fuzzy OCR recovery (Phase 2), storing tight reuse offsets in `lcs_begin`, `lcs_end`, and `lcs_text`.
+   - **Cross-episode diachronic linking & noise removal**: sub-clusters from the same parent whose medoids share **≥ 12 contiguous tokens** are linked via `related_cluster_ids` and `related_cluster_overlaps`. **Unlinked singletons** (`cluster_size == 1` with no `related_cluster_ids`) are dropped as drift/boilerplate noise; linked singletons are retained as diachronic reprint anchors.
+   - **Coverage-medoid two-phase OCR-tolerant passage trimming**: selects the cluster medoid by **token coverage/containment** (favoring the most complete witness), aligns each passage using length-weighted collinear exact anchors disjoint in both passages (Phase 1) + local bipartite fuzzy OCR recovery (Phase 2), and stores tight reuse offsets in `lcs_begin`, `lcs_end`, and `lcs_text`.
+3. **Stage 3 — Document-cluster index & passage enrichment** (`--stage=index`): builds `tr_doc_cluster_index` in parallel and stream-enriches all 256 `tr_passages` shards with `connected_clusters` and `n_connected_clusters`.
 
 ---
 
@@ -51,7 +48,21 @@ The new alignment eliminates catastrophic over-trimming at OCR typos and trims o
 
 ---
 
-## 4. Full-Corpus Results (`refined_v3_45d`, All 256 Buckets)
+## 4. Full-Corpus Results (All 256 Buckets)
+
+### 4.1 Unified Single-Stage Run (`unified_v1`, Raw `out.json/` → Solr-Ready)
+
+Executed end-to-end on a 30-CPU server (`s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/unified_v1/`) in **~1h 53m** total wall-clock time (0 errors across all 256 buckets):
+
+| Stage | Duration | Result |
+| :--- | :--- | :--- |
+| **Stage 1 — Bucket** (`--stage=bucket`, 24 workers) | ~3 min | 4,323 raw `out.json` files → 256 Parquet buckets (preserving `pages`/`coords`) |
+| **Stage 2 — Refine** (`--stage=refine`, 28 workers) | 1h 41m | **9,655,782** clusters, **21,739,484** passages (`tr_clusters/`, `tr_passages/`) |
+| **Stage 3 — Index & Enrich** (`--stage=index`, 24 workers) | 9m 26s | **10,428,077** doc-cluster index records + all 256 passage shards enriched with `connected_clusters` |
+
+*(Slight count reduction vs. `refined_v3_45d` below reflects the correctness fixes: recursive reclustering of unmatched passages in `>500` episodes, `\w+` k-mer candidate tokenization, disjoint anchor chaining in both passages, and terminal-row anchor flushing.)*
+
+### 4.2 Detailed Comparison (`refined_v2` vs. `refined_v3_45d`)
 
 Computed across all 256 buckets (`s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/results/refined_v3_45d/`) with `scripts/compute_refined_stats.py`, compared against the earlier 365-day-gate / 60-day-gap run (`refined_v2`):
 
@@ -88,5 +99,5 @@ Computed across all 256 buckets (`s3://130-component-sandbox/textreuse/textreuse
   PYTHONPATH=. .venv/bin/python scripts/app_cluster_viz.py
   ```
   Opens at `http://127.0.0.1:7860`, pointed at `s3://130-component-sandbox/textreuse/textreuse_passim_v1-0-0/results/refined_v3_45d/`.
-- **Next step — Solr / `impresso-pyindexing` export**:
-  Project `refined_v3_45d` back into indexer-compatible `tr_clusters`, `tr_passages` (restoring page/region coordinates and updating `cluster_id`/`connected_clusters`), and `tr_doc_cluster_index` once the new frontend schema for episodic clusters + `related_cluster_ids` is finalized.
+- **Next step — `impresso-pyindexing` handoff**:
+  `unified_v1` already emits indexer-compatible `tr_clusters/`, `tr_passages/` (with `pages`/`coords`, `lcs_*`, and `connected_clusters`), and `tr_doc_cluster_index/`. Confirm with the indexing team whether `tr_passages` can remain bucketed (`tr_passages_b<k>.jsonl.bz2`) or needs per-`<NP>/<YYYY>` regrouping before promoting to production S3.
