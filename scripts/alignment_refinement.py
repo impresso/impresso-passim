@@ -11,8 +11,15 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 
+_DEHYPHEN_RE = re.compile(r"[-¬]+\s+")
+_TOKEN_RE = re.compile(r"\w+(?:[-¬]+\s+\w+)*")
+
+
 def tokenize_with_offsets(text: str) -> List[Tuple[str, int, int]]:
     """Tokenize text into lowercase alphanumeric words while preserving char offsets.
+
+    Rejoins line-break hyphenated words (e.g. 'mil- liards', 're-- vint', 'bo¬ che')
+    into a single normalized token while keeping the exact original character span.
 
     Args:
         text: Input string.
@@ -21,8 +28,8 @@ def tokenize_with_offsets(text: str) -> List[Tuple[str, int, int]]:
         List of tuples: (token_str, start_char_offset, end_char_offset)
     """
     return [
-        (match.group().lower(), match.start(), match.end())
-        for match in re.finditer(r"\w+", text)
+        (_DEHYPHEN_RE.sub("", match.group()).lower(), match.start(), match.end())
+        for match in _TOKEN_RE.finditer(text)
     ]
 
 

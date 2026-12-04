@@ -70,7 +70,8 @@ def _candidate_pairs_by_kmer(passages: List[Dict], k: int) -> set:
     from collections import defaultdict
     index = defaultdict(list)
     for idx, p in enumerate(passages):
-        words = re.findall(r"\w+", (p.get("text") or "").lower())
+        norm = re.sub(r"[-¬]+\s+", "", (p.get("text") or "").lower())
+        words = re.findall(r"\w+", norm)
         if len(words) < k:
             continue
         seen_kgrams = set()

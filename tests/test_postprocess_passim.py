@@ -189,3 +189,20 @@ def test_louvain_membership_is_independent_of_python_hash_seed():
         outputs.append(res.stdout.strip())
 
     assert outputs[0] == outputs[1]
+
+
+def test_dehyphenation_matches_split_words_with_exact_offsets():
+    """Line-break hyphenations ('mil- liards', 're-- vint') must match intact words with original char spans."""
+    from scripts.alignment_refinement import find_chained_contiguous_spans, tokenize_with_offsets
+
+    text_a = "Les Américains dépensent 20 mil- liards de francs et re-- vint"
+    text_b = "Les Américains dépensent 20 milliards de francs et revint"
+
+    toks_a = tokenize_with_offsets(text_a)
+    assert [t[0] for t in toks_a] == ["les", "américains", "dépensent", "20", "milliards", "de", "francs", "et", "revint"]
+    # Original character offsets of 'mil- liards' are preserved
+    mil_tok = toks_a[4]
+    assert text_a[mil_tok[1]:mil_tok[2]] == "mil- liards"
+
+    chain = find_chained_contiguous_spans(text_a, text_b, min_anchor_tokens=3)
+    assert sum(a["length"] for a in chain) == 9
