@@ -203,8 +203,14 @@ def align_two_phase_with_ocr(
     ocr_matches = []
     matched_tokens_count = 0
 
-    def resolve_gap(gap_a_start, gap_a_end, gap_b_start, gap_b_end):
-        """Phase 2: bipartite fuzzy matching of words within one bounded gap."""
+    def resolve_gap(gap_a_start, gap_a_end, gap_b_start, gap_b_end, edge: Optional[str] = None):
+        """Phase 2: bipartite fuzzy matching of words within one bounded gap.
+
+        For leading/trailing edge gaps, applies a Smith-Waterman cumulative extension
+        score (+2 content word, +1 short word, -2 unmatched) outward from the anchor
+        so isolated function words across long unrelated stretches do not pull the
+        passage boundary outward.
+        """
         nonlocal matched_tokens_count
         len_gap_a = gap_a_end - gap_a_start
         len_gap_b = gap_b_end - gap_b_start
@@ -216,6 +222,7 @@ def align_two_phase_with_ocr(
         # Robust bipartite matching within the local gap
         # Allows matching even when an OCR error is accompanied by a stray character or inserted word
         used_b = set()
+        matched_by_i1 = {}
         for i1, w_a in enumerate(sub_a):
             best_sim = 0.0
             best_j1 = -1
@@ -229,14 +236,42 @@ def align_two_phase_with_ocr(
 
             if best_sim >= ocr_sim_threshold and best_j1 != -1:
                 used_b.add(best_j1)
-                pos_a = gap_a_start + i1
-                pos_b = gap_b_start + best_j1
-                match_type = "exact" if best_sim == 1.0 else "ocr"
-                spans_a.append((toks_a[pos_a][1], toks_a[pos_a][2], match_type))
-                spans_b.append((toks_b[pos_b][1], toks_b[pos_b][2], match_type))
-                if match_type == "ocr":
-                    ocr_matches.append((w_a, sub_b[best_j1], round(best_sim, 2)))
-                matched_tokens_count += 1
+                matched_by_i1[i1] = (best_j1, best_sim, w_a, sub_b[best_j1])
+
+        if not matched_by_i1:
+            return
+
+        if edge in ("leading", "trailing"):
+            order = range(len_gap_a - 1, -1, -1) if edge == "leading" else range(len_gap_a)
+            score = 0
+            best_score = 0
+            best_step = -1
+            ordered_indices = list(order)
+            for step, i1 in enumerate(ordered_indices):
+                if i1 in matched_by_i1:
+                    score += 2 if len(sub_a[i1]) >= 4 else 1
+                else:
+                    score -= 2
+                if score > best_score:
+                    best_score = score
+                    best_step = step
+            if best_step < 0:
+                return
+            keep_i1 = set(ordered_indices[: best_step + 1])
+        else:
+            keep_i1 = set(matched_by_i1.keys())
+
+        for i1, (best_j1, best_sim, w_a, w_b) in matched_by_i1.items():
+            if i1 not in keep_i1:
+                continue
+            pos_a = gap_a_start + i1
+            pos_b = gap_b_start + best_j1
+            match_type = "exact" if best_sim == 1.0 else "ocr"
+            spans_a.append((toks_a[pos_a][1], toks_a[pos_a][2], match_type))
+            spans_b.append((toks_b[pos_b][1], toks_b[pos_b][2], match_type))
+            if match_type == "ocr":
+                ocr_matches.append((w_a, w_b, round(best_sim, 2)))
+            matched_tokens_count += 1
 
     for idx, anc in enumerate(anchors):
         # Phase 1: Exact anchor span
@@ -257,10 +292,12 @@ def align_two_phase_with_ocr(
         resolve_gap(
             max(0, first["start_a"] - max_gap_tokens), first["start_a"],
             max(0, first["start_b"] - max_gap_tokens), first["start_b"],
+            edge="leading",
         )
         resolve_gap(
             last["end_a"], min(len(words_a), last["end_a"] + max_gap_tokens),
             last["end_b"], min(len(words_b), last["end_b"] + max_gap_tokens),
+            edge="trailing",
         )
 
     # Sort spans by starting character offset

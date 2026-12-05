@@ -174,9 +174,12 @@ flowchart TD
 > The result is a more reliable representation of how newspaper content circulated, was reproduced, and changed over time.
 
 > [!NOTE]
-> **Determinism & Edge-Case Guarantees (Dec 2026)**
-> - **Large episodes (`> 500` passages)**: passages that do not match any sampled community medoid are recursively reclustered on their own evidence rather than merged into a catch-all group, so unrelated passages remain individual singletons.
-> - **Punctuation-safe candidate filtering**: the $k$-mer candidate index tokenizes with `\w+` (matching `tokenize_with_offsets`), preventing punctuation from dropping genuine reuse edges.
+> **Finalized Alignment, Trimming & Determinism Rules (Dec 2026)**
+> - **Offset-preserving de-hyphenation**: `tokenize_with_offsets` matches `\w+(?:[-¬]+\s+\w+)*` and strips `[-¬]+\s+` from the normalized token while keeping the exact `[start, end)` character span in the raw text (same normalization in `_candidate_pairs_by_kmer`).
+> - **Smith-Waterman edge scoring**: Phase 2 leading/trailing gap recovery walks outward from the first/last anchor with a cumulative score (`+2` content word `len >= 4`, `+1` short word, `-2` unmatched) so isolated function words across long unrelated stretches cannot pull `lcs_begin`/`lcs_end` outward.
+> - **Boundary punctuation snapping**: `expand_boundary_punctuation` snaps `lcs_begin`/`lcs_end` over immediately attached leading/trailing punctuation (`«`, `"`, `.`, `!`, `?`, `»`, etc.).
+> - **Cross-episode link spans & linked-singleton trimming**: `link_cross_episodes` records `related_cluster_spans` (`{"begin", "end", "text"}`) alongside `related_cluster_overlaps`, and trims 1-passage linked episodes against their strongest linked partner's medoid (`min_anchor_tokens=6`).
+> - **Large episodes (`> 500` passages)**: unmatched passages are recursively reclustered on their own evidence rather than merged into a catch-all group.
 > - **Two-phase anchor chaining**: exact runs are flushed at both matrix boundaries (last column and last row), and collinear chaining enforces disjointness in **both** passages (`end_a <= start_a` and `end_b <= start_b`).
 > - **Hash-seed-independent Louvain & medoid selection**: component subgraphs are built with sorted nodes and edges before calling `louvain_communities`, and medoid candidates are sorted by stable passage ID, ensuring identical outputs across `PYTHONHASHSEED` values.
 

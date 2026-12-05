@@ -28,9 +28,17 @@ Implemented as a **unified single-stage pipeline** in [`scripts/postprocess_pass
 2. **Stage 2 — Unified 45-day temporal splitting + Louvain + medoid trimming** (`--stage=refine`):
    - Any cluster with `time_delta > 45` days or `cluster_size > 100` is split at gaps `> 45` days into temporal episodes, then partitioned by deterministic Louvain communities on a `\w+` $k$-mer-indexed contiguous-match graph (`min_tokens=6`, with deterministic sampling and recursive reclustering of unmatched passages for episodes `> 500` passages).
    - Tight single-episode clusters (`time_delta <= 45` and `cluster_size <= 100`) stay intact.
-   - **Cross-episode diachronic linking & noise removal**: sub-clusters from the same parent whose medoids share **≥ 12 contiguous tokens** are linked via `related_cluster_ids` and `related_cluster_overlaps`. **Unlinked singletons** (`cluster_size == 1` with no `related_cluster_ids`) are dropped as drift/boilerplate noise; linked singletons are retained as diachronic reprint anchors.
-   - **Coverage-medoid two-phase OCR-tolerant passage trimming**: selects the cluster medoid by **token coverage/containment** (favoring the most complete witness), aligns each passage using length-weighted collinear exact anchors disjoint in both passages (Phase 1) + local bipartite fuzzy OCR recovery (Phase 2), and stores tight reuse offsets in `lcs_begin`, `lcs_end`, and `lcs_text`.
+   - **Cross-episode diachronic linking & noise removal**: sub-clusters from the same parent whose medoids share **≥ 12 contiguous tokens** are linked via `related_cluster_ids`, `related_cluster_overlaps` (longest exact run), and `related_cluster_spans` (`{"begin", "end", "text"}` in each episode's medoid). **Unlinked singletons** (`cluster_size == 1` with no `related_cluster_ids`) are dropped as drift/boilerplate noise; **linked singletons** are retained and trimmed against their strongest linked partner's medoid (`min_anchor_tokens=6`) to exclude unrelated surrounding text.
+   - **Coverage-medoid two-phase OCR-tolerant passage trimming**: selects the cluster medoid by **token coverage/containment**, tokenizes with offset-preserving de-hyphenation (`[-¬]+\s+`), aligns each passage using length-weighted collinear exact anchors disjoint in both passages (Phase 1) + local bipartite fuzzy OCR recovery with Smith-Waterman cumulative edge scoring (`+2` content word, `+1` short word, `-2` unmatched; Phase 2), snaps boundaries over attached punctuation, and stores tight reuse offsets in `lcs_begin`, `lcs_end`, and `lcs_text`.
 3. **Stage 3 — Document-cluster index & passage enrichment** (`--stage=index`): builds `tr_doc_cluster_index` in parallel and stream-enriches all 256 `tr_passages` shards with `connected_clusters` and `n_connected_clusters`.
+
+### Output Data Model (`unified_v1`)
+
+All outputs preserve full backward compatibility with `impresso-pyindexing`:
+
+- **`tr_clusters/tr_clusters_b<0..255>.jsonl.bz2`**: keeps `id`, `min_date`, `max_date`, `cluster_size`, `time_delta`, `newspapers`, `passages`, `doc_ids`, `lexical_overlap`; adds `parent_cluster_id`, `parent_cluster_size`, `related_cluster_ids`, `related_cluster_overlaps` (`{partner_id: longest_exact_run_words}`), and `related_cluster_spans` (`{partner_id: {"begin", "end", "text"}}`).
+- **`tr_passages/tr_passages_b<0..255>.jsonl.bz2`**: preserves the unmodified raw passim window (`begin`, `end`, `text`, `pages`/`coords`, `connected_clusters`, `n_connected_clusters`) and adds the trimmed core in the same character coordinate space: `lcs_begin`, `lcs_end`, `lcs_text`, and `lcs_token_count` (so head margin = `text[0 : lcs_begin - begin]`, core = `lcs_text`, tail margin = `text[lcs_end - begin :]`).
+- **`tr_doc_cluster_index/tr_doc_cluster_index-0000.jsonl.bz2`**: `{"docid", "clusters", "title_year"}`.
 
 ---
 
