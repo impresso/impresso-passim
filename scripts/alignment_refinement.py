@@ -13,6 +13,21 @@ from typing import Dict, List, Optional, Tuple
 
 _DEHYPHEN_RE = re.compile(r"[-¬]+\s+")
 _TOKEN_RE = re.compile(r"\w+(?:[-¬]+\s+\w+)*")
+_LEADING_PUNCT_RE = re.compile(r"[«“\"'(\[]+$")
+_TRAILING_PUNCT_RE = re.compile(r"^[.!?,;:»”\"')\]\u2026]+")
+
+
+def expand_boundary_punctuation(text: str, rel_start: int, rel_end: int) -> Tuple[int, int]:
+    """Snap a word-token character span to include immediately attached boundary punctuation."""
+    if rel_start > 0:
+        m = _LEADING_PUNCT_RE.search(text[:rel_start])
+        if m:
+            rel_start = m.start()
+    if rel_end < len(text):
+        m = _TRAILING_PUNCT_RE.match(text[rel_end:])
+        if m:
+            rel_end += m.end()
+    return rel_start, rel_end
 
 
 def tokenize_with_offsets(text: str) -> List[Tuple[str, int, int]]:
@@ -473,8 +488,7 @@ def refine_cluster_passages_with_medoid(
         r["lcs_token_count"] = total_tokens
 
         if spans_a and total_tokens >= min_tokens:
-            rel_start = spans_a[0][0]
-            rel_end = spans_a[-1][1]
+            rel_start, rel_end = expand_boundary_punctuation(text, spans_a[0][0], spans_a[-1][1])
             base_begin = r.get("begin", 0)
             r["lcs_begin"] = base_begin + rel_start
             r["lcs_end"] = base_begin + rel_end

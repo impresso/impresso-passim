@@ -240,6 +240,7 @@ def refine_raw_cluster(
                 "parent_cluster_size": rec["parent_cluster_size"],
                 "related_cluster_ids": rec.get("related_cluster_ids"),
                 "related_cluster_overlaps": rec.get("related_cluster_overlaps"),
+                "related_cluster_spans": rec.get("related_cluster_spans"),
             })
 
     cluster_docs: List[Dict[str, Any]] = []
@@ -266,6 +267,8 @@ def refine_raw_cluster(
         if ic.get("related_cluster_ids"):
             c_doc["related_cluster_ids"] = ic["related_cluster_ids"]
             c_doc["related_cluster_overlaps"] = ic["related_cluster_overlaps"]
+            if ic.get("related_cluster_spans"):
+                c_doc["related_cluster_spans"] = ic["related_cluster_spans"]
         cluster_docs.append(c_doc)
 
         for p in ic["passages_dicts"]:

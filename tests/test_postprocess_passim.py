@@ -206,3 +206,55 @@ def test_dehyphenation_matches_split_words_with_exact_offsets():
 
     chain = find_chained_contiguous_spans(text_a, text_b, min_anchor_tokens=3)
     assert sum(a["length"] for a in chain) == 9
+
+
+def test_cross_episode_link_spans_and_singleton_trimming():
+    """Linked episodes record exact shared spans, and 1-passage linked episodes trim against their partner."""
+    from scripts.link_cross_episode_clusters import link_cross_episodes
+
+    shared = (
+        "LE PRENOM DU JOUR ALBERT D origine germanique il signifie noble et illustre "
+        "ce qui en fait un prenom royal ideal"
+    )
+    subs = [
+        {
+            "id": "c1-sub1",
+            "parent_cluster_id": "c1",
+            "passages": [
+                {"id": "p1", "begin": 100, "end": 100 + len("Birthdays Sept 5. " + shared), "text": "Birthdays Sept 5. " + shared},
+                {"id": "p2", "begin": 200, "end": 200 + len("Birthdays Sept 5. " + shared), "text": "Birthdays Sept 5. " + shared},
+            ],
+        },
+        {
+            "id": "c1-sub2",
+            "parent_cluster_id": "c1",
+            "passages": [
+                {"id": "p3", "begin": 500, "end": 500 + len("Unrelated March 27 birthdays. " + shared), "text": "Unrelated March 27 birthdays. " + shared},
+            ],
+        },
+    ]
+    linked = link_cross_episodes(subs, min_tokens=12)
+    by_id = {s["id"]: s for s in linked}
+
+    # #2: Both episodes record the exact cross-episode shared span
+    assert "c1-sub2" in by_id["c1-sub1"]["related_cluster_spans"]
+    assert "ALBERT" in by_id["c1-sub1"]["related_cluster_spans"]["c1-sub2"]["text"]
+    assert "Unrelated" not in by_id["c1-sub2"]["related_cluster_spans"]["c1-sub1"]["text"]
+
+    # #1: Singleton episode c1-sub2 is trimmed against c1-sub1's medoid (dropping March 27 birthdays)
+    p3 = by_id["c1-sub2"]["passages"][0]
+    assert "Unrelated" not in p3["lcs_text"]
+    assert "ALBERT" in p3["lcs_text"]
+    assert p3["lcs_begin"] > 500
+
+
+def test_expand_boundary_punctuation_keeps_attached_quotes_and_period():
+    """Attached leading quotes and trailing periods must not be trimmed off."""
+    from scripts.alignment_refinement import expand_boundary_punctuation
+
+    text = "Prefix « Bon chien »."
+    s, e = expand_boundary_punctuation(text, 9, 18)  # "Bon chien"
+    assert text[s:e] == "Bon chien"
+    text2 = "Prefix «Bon chien»."
+    s2, e2 = expand_boundary_punctuation(text2, 8, 17)
+    assert text2[s2:e2] == "«Bon chien»."
